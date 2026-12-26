@@ -157,6 +157,11 @@ hosts.
 
 The web app reads `QSCW2` and the legacy format. It does not read `QSCW3` files.
 
+## PWA icons
+
+PNG icons are generated, not committed: run `python3 scripts/generate_icons.py`
+(requires Pillow) before deploy so `static/icons/icon-*.png` exist.
+
 ## Tests
 
 ```bash
