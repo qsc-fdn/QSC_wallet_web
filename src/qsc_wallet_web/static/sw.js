@@ -3,18 +3,17 @@
    the fallback when the network is down. The shell lives under the directory
    of this script, so the wallet works at / and at /wallet/. */
 var BASE = new URL("./", self.location.href).pathname;
-var CACHE = "qsc-wallet-v10";
+var CACHE = "qsc-wallet-v11";
 var SHELL = [
   BASE,
   BASE + "assets/styles.css",
   BASE + "assets/app.js",
   BASE + "assets/qsc_pq.js",
   BASE + "assets/sphincs.js",
-  BASE + "assets/wallet_crypto.js",
+  BASE + "assets/qsc_core.js",
   BASE + "assets/qrcode.js",
   BASE + "assets/bip39.js",
   BASE + "assets/i18n.js",
-  BASE + "assets/icons/icon-192.png",
   BASE + "manifest.webmanifest"
 ];
 
@@ -27,7 +26,7 @@ self.addEventListener("install", function (event) {
 self.addEventListener("activate", function (event) {
   event.waitUntil(caches.keys().then(function (keys) {
     return Promise.all(keys.filter(function (key) {
-      return key !== CACHE;
+      return key.indexOf("qsc-wallet-") === 0 && key !== CACHE;
     }).map(function (key) { return caches.delete(key); }));
   }).then(function () { return self.clients.claim(); }));
 });

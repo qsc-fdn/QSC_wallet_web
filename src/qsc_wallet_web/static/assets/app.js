@@ -232,41 +232,66 @@
 
   /* ---------------- vault (QSCW2, same format as the node) ---------------- */
 
-  async function deriveKey(passphrase, salt) {
-    var material = await crypto.subtle.importKey(
-      "raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveKey"]);
-    return crypto.subtle.deriveKey(
-      { name: "PBKDF2", salt: salt, iterations: 200000, hash: "SHA-256" },
-      material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  function core() {
+    if (!window.QSCCore) throw new Error(t("Wallet core did not load. Reload the page."));
+    return window.QSCCore;
   }
 
   async function encryptSecret(hexSecret, passphrase) {
     if (!window.crypto || !crypto.subtle) throw new Error(t("This page needs HTTPS for WebCrypto."));
-    var magic = new TextEncoder().encode("QSCW2");
-    var salt = crypto.getRandomValues(new Uint8Array(16));
-    var nonce = crypto.getRandomValues(new Uint8Array(12));
-    var key = await deriveKey(passphrase, salt);
-    var body = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: nonce, additionalData: magic },
-      key, new TextEncoder().encode(hexSecret));
-    var out = new Uint8Array(magic.length + salt.length + nonce.length + body.byteLength);
-    out.set(magic, 0);
-    out.set(salt, magic.length);
-    out.set(nonce, magic.length + salt.length);
-    out.set(new Uint8Array(body), magic.length + salt.length + nonce.length);
-    return b64encode(out);
+    return core().encryptSecret(hexSecret, passphrase);
   }
 
-  function decryptSecret(payload, passphrase) {
-    if (!(window.QSCWalletCrypto && typeof window.QSCWalletCrypto.decrypt === "function")) {
-      throw new Error(t("Unlock helper did not load. Reload the page."));
-    }
+  /* Returns {secret, legacy}. Legacy AES-CTR payloads are unauthenticated
+   * with a weak KDF: only read when the caller confirmed the warning. */
+  async function decryptSecret(payload, passphrase, allowLegacy) {
+    if (!window.crypto || !crypto.subtle) throw new Error(t("This page needs HTTPS for WebCrypto."));
     try {
-      return window.QSCWalletCrypto.decrypt(payload, passphrase);
+      return await core().decryptSecret(payload, passphrase, { allowLegacy: !!allowLegacy });
     } catch (error) {
-      // The library says "aes-gcm: invalid tag" when the passphrase does not match.
+      if (/legacy wallet file/i.test(String(error && error.message))) throw error;
       throw new Error(t("Wrong passphrase or damaged key."));
     }
+  }
+
+  /* Derive the key pair locally from a phrase. The phrase, passphrase, and
+   * seed never leave this device. */
+  async function deriveLocalWallet(phrase, scheme, index, bip39Passphrase) {
+    var lib = wordLib();
+    if (!lib) throw new Error(t("Word list did not load. Reload the page."));
+    if (!window.QSCPQ || typeof window.QSCPQ.keygen !== "function") {
+      throw new Error(t("The signer did not load. Reload the page."));
+    }
+    var seed = await core().deriveSchemeSeed(
+      lib.words, phrase, scheme, index, bip39Passphrase || "");
+    try {
+      var pair = window.QSCPQ.keygen(scheme, core().bytesToHex(seed));
+      var address = core().addressToString(
+        core().addressFromPk(core().hexToBytes(pair.publicKey)));
+      return { pk: pair.publicKey, sk: pair.secretKey, address: address, scheme: scheme };
+    } finally {
+      seed.fill(0);
+    }
+  }
+
+  /* Bind a secret key to its public key and address locally. For ML-DSA the
+   * pk is recomputed from the sk; for SLH-DSA the pk is embedded in the sk.
+   * A stored/file/relay address that disagrees is never trusted. */
+  function bindKey(scheme, secretHex) {
+    var c = core();
+    var sk = String(secretHex || "").replace(/^0x/i, "").toLowerCase();
+    if (!/^[0-9a-f]+$/.test(sk) || sk.length !== SK_LEN[scheme]) {
+      throw new Error(t("Wrong passphrase or damaged key."));
+    }
+    var pk;
+    if (scheme === "slh_dsa_sha2_256s") {
+      pk = sk.slice(128);
+    } else {
+      if (!window.QSCPQ) throw new Error(t("The signer did not load. Reload the page."));
+      pk = window.QSCPQ.publicKey(scheme, sk);
+    }
+    var address = c.addressToString(c.addressFromPk(c.hexToBytes(pk)));
+    return { pk: pk, sk: sk, address: address, scheme: scheme };
   }
 
   function saveVault(vault) {
@@ -348,16 +373,18 @@
 
   function openSession(hexSecret) {
     var vault = state.vault;
-    var expected = SK_LEN[vault.scheme];
-    var hex = String(hexSecret || "").replace(/^0x/i, "");
-    if (!/^[0-9a-fA-F]+$/.test(hex) || (expected && hex.length !== expected)) {
-      throw new Error(t("Wrong passphrase or damaged key."));
+    var bound = bindKey(vault.scheme, hexSecret);
+    if (vault.pk && String(vault.pk).toLowerCase() !== bound.pk.toLowerCase()) {
+      throw new Error(t("Stored wallet does not match its key. Restore from backup."));
+    }
+    if (vault.address && String(vault.address).toLowerCase() !== bound.address.toLowerCase()) {
+      throw new Error(t("Stored wallet does not match its key. Restore from backup."));
     }
     state.session = {
-      address: vault.address,
-      pk: vault.pk,
+      address: bound.address,
+      pk: bound.pk,
       scheme: vault.scheme,
-      sk: hex,
+      sk: bound.sk,
       since: Date.now()
     };
     resetIdle();
@@ -406,7 +433,7 @@
     var pass = $("create-pass").value;
     var pass2 = $("create-pass2").value;
     banner($("create-error"), "");
-    if (pass.length < 8) return banner($("create-error"), t("Use a passphrase of at least 8 characters."));
+    if (pass.length < 12) return banner($("create-error"), t("Use a passphrase of at least 12 characters."));
     if (pass !== pass2) return banner($("create-error"), t("The passphrases do not match."));
     if (!window.crypto || !crypto.subtle) {
       return banner($("create-error"), t("This page needs HTTPS. Open the https address."));
@@ -415,24 +442,25 @@
     busy(button, true, t("Creating…"));
     try {
       var scheme = $("create-scheme").value;
-      var result = await api("/api/wallet/create", { scheme: scheme });
-      if (!result || !result.hexseed || !result.pk || !result.mnemonic) {
-        throw new Error(t("The node returned an empty wallet."));
-      }
-      var enc = await encryptSecret(result.hexseed, pass);
+      var lib = wordLib();
+      if (!lib) throw new Error(t("Word list did not load. Reload the page."));
+      /* Entropy, phrase, and keys are generated on this device only. */
+      var mnemonic = core().generateMnemonic(lib.words);
+      var result = await deriveLocalWallet(mnemonic, scheme, 0, "");
+      var enc = await encryptSecret(result.sk, pass);
       var vault = {
         version: 1,
         address: result.address,
         pk: result.pk,
         scheme: scheme,
         enc: enc,
-        index: result.index || 0,
+        index: 0,
         created: new Date().toISOString()
       };
       state.meta = { lockMinutes: 5 };
       saveVault(vault);
-      renderPhrase($("backup-phrase"), result.mnemonic);
-      VERIFY.words = String(result.mnemonic).trim().split(/\s+/);
+      renderPhrase($("backup-phrase"), mnemonic);
+      VERIFY.words = mnemonic.split(" ");
       VERIFY.positions = [];
       $("backup-words").hidden = false;
       $("backup-check").hidden = true;
@@ -442,7 +470,7 @@
       $("create-form").reset();
       state.session = {
         address: vault.address, pk: vault.pk, scheme: scheme,
-        sk: result.hexseed, since: Date.now()
+        sk: result.sk, since: Date.now()
       };
       resetIdle();
       goto("backup");
@@ -729,22 +757,16 @@
       if (!/^\d+$/.test(indexText) || Number(indexText) > 4294967295) {
         throw new Error(t("Key index must be between 0 and 4294967295."));
       }
-      if (newPass.length < 8) throw new Error(t("Set a new passphrase of at least 8 characters for this device."));
+      if (newPass.length < 12) throw new Error(t("Set a new passphrase of at least 12 characters for this device."));
       if (!window.crypto || !crypto.subtle) {
         throw new Error(t("This page needs HTTPS. Open the https address."));
       }
       if (!confirmReplace()) return;
       busy(button, true, t("Restoring…"));
-      var result = await api("/api/wallet/recover", {
-        mnemonic: phrase,
-        scheme: scheme,
-        index: Number(indexText),
-        passphrase: $("recover-passphrase").value
-      });
-      if (!result || !result.hexseed || !result.pk || !result.address) {
-        throw new Error(t("The node returned an empty wallet."));
-      }
-      var enc = await encryptSecret(result.hexseed, newPass);
+      /* Derived locally; the phrase and BIP39 passphrase are never sent. */
+      var result = await deriveLocalWallet(
+        phrase, scheme, Number(indexText), $("recover-passphrase").value);
+      var enc = await encryptSecret(result.sk, newPass);
       var vault = {
         version: 1,
         address: result.address,
@@ -758,7 +780,7 @@
       saveVault(vault);
       state.session = {
         address: vault.address, pk: vault.pk, scheme: scheme,
-        sk: result.hexseed, since: Date.now()
+        sk: result.sk, since: Date.now()
       };
       resetIdle();
       RECOVER.words = new Array(24).fill("");
@@ -842,7 +864,7 @@
       var file = fileInput.files && fileInput.files[0];
       var passphrase = $("import-pass").value;
       var newPass = $("import-pass-new").value;
-      if (newPass.length < 8) throw new Error(t("Set a new passphrase of at least 8 characters for this device."));
+      if (newPass.length < 12) throw new Error(t("Set a new passphrase of at least 12 characters for this device."));
       if (!confirmReplace()) return;
 
       if (file) {
@@ -863,10 +885,7 @@
         else if (bytes === 4896) scheme = "ml_dsa_87";
         else if (bytes === 128) scheme = "slh_dsa_sha2_256s";
         if (!scheme) throw new Error(tf("Unrecognised secret key length ({n} bytes).", { n: bytes }));
-        var pk = scheme === "slh_dsa_sha2_256s"
-          ? raw.slice(0, 128)
-          : window.QSCPQ.publicKey(scheme, raw);
-        item = { pk: pk, hexseed: raw, scheme: scheme };
+        item = { hexseed: raw, scheme: scheme };
       }
 
       var secret = item.hexseed;
@@ -874,25 +893,40 @@
       var looksHex = /^[0-9a-fA-F]+$/.test(secret);
       if (!looksHex) {
         if (!passphrase) throw new Error(t("This file is encrypted. Enter its passphrase."));
-        secret = decryptSecret(secret, passphrase);
+        var allowLegacy = false;
+        if (core().isLegacyPayload(secret)) {
+          allowLegacy = window.confirm(t(
+            "This is a legacy wallet file with weak, unauthenticated encryption. " +
+            "Import it only if you trust this file, then it will be re-encrypted. Continue?"));
+          if (!allowLegacy) throw new Error(t("Import cancelled."));
+        }
+        var decrypted = await decryptSecret(secret, passphrase, allowLegacy);
+        secret = decrypted.secret;
+        if (decrypted.legacy) {
+          toast(t("Legacy wallet imported and re-encrypted with the new format."));
+        }
       }
       secret = String(secret).replace(/^0x/i, "");
-      var itemScheme = schemeFromItem(item);
-      if (itemScheme && SK_LEN[itemScheme] && secret.length !== SK_LEN[itemScheme]) {
-        throw new Error(t("Wrong passphrase or damaged key."));
-      }
+      var itemScheme = schemeFromItem(item) ||
+        Object.keys(SK_LEN).filter(function (name) {
+          return SK_LEN[name] === secret.length;
+        })[0] || "";
       if (!itemScheme) throw new Error(t("Cannot read the signature scheme of this wallet."));
-
-      var derived = await api("/api/wallet/address-from-pk", { pk: item.pk });
-      if (!derived.address) throw new Error(t("The node could not derive the address."));
-      if (item.address && String(item.address).toLowerCase() !== String(derived.address).toLowerCase()) {
+      /* Address and pk are derived from the secret key on this device;
+       * anything the file claims is checked, never trusted. */
+      var bound = bindKey(itemScheme, secret);
+      if (item.pk && String(item.pk).replace(/^0x/i, "").toLowerCase() !== bound.pk.toLowerCase()) {
+        throw new Error(t("This file's public key does not match its secret key."));
+      }
+      if (item.address && String(item.address).toLowerCase() !== bound.address.toLowerCase()) {
         toast(t("Address did not match the key; the derived one is used."));
       }
+      secret = bound.sk;
       var enc2 = await encryptSecret(secret, newPass);
       var vault = {
         version: 1,
-        address: derived.address,
-        pk: item.pk,
+        address: bound.address,
+        pk: bound.pk,
         scheme: itemScheme,
         enc: enc2,
         created: new Date().toISOString()
@@ -921,7 +955,7 @@
 
   /* ---------------- unlock ---------------- */
 
-  function unlockWallet(event) {
+  async function unlockWallet(event) {
     event.preventDefault();
     var button = $("unlock-submit");
     banner($("unlock-error"), "");
@@ -931,18 +965,17 @@
       return;
     }
     busy(button, true, t("Opening…"));
-    setTimeout(function () {
-      try {
-        var vault = state.vault;
-        openSession(decryptSecret(vault.enc, passphrase));
-        $("unlock-pass").value = "";
-        goto("home");
-      } catch (error) {
-        banner($("unlock-error"), userError(error));
-      } finally {
-        busy(button, false);
-      }
-    }, 20);
+    try {
+      var vault = state.vault;
+      var decrypted = await decryptSecret(vault.enc, passphrase, false);
+      openSession(decrypted.secret);
+      $("unlock-pass").value = "";
+      goto("home");
+    } catch (error) {
+      banner($("unlock-error"), userError(error));
+    } finally {
+      busy(button, false);
+    }
   }
 
   /* ---------------- home ---------------- */
@@ -953,7 +986,7 @@
     $("home-address").textContent = address;
     $("net-text").textContent = t("checking");
     try {
-      var data = await api("/api/overview?address=" + encodeURIComponent(address), null, "GET");
+      var data = await api("/api/overview", { address: address });
       state.overview = data;
       var account = data.account || {};
       $("home-balance").textContent = formatQsc(BigInt(account.balance || 0)) + " QSC";
@@ -1002,7 +1035,7 @@
       left.appendChild(sub);
       var amount = document.createElement("span");
       amount.className = "amount " + (row.direction === "in" ? "in" : "out");
-      amount.textContent = (row.amount > 0 ? "+" : "") + formatQsc(BigInt(row.amount || 0)) + " QSC";
+      amount.textContent = (BigInt(row.amount || 0) > 0n ? "+" : "") + formatQsc(BigInt(row.amount || 0)) + " QSC";
       line.appendChild(left);
       line.appendChild(amount);
       box.appendChild(line);
@@ -1014,7 +1047,7 @@
     var box = $("history-list");
     box.textContent = t("Loading…");
     try {
-      var data = await api("/api/overview?address=" + encodeURIComponent(state.session.address), null, "GET");
+      var data = await api("/api/overview", { address: state.session.address });
       state.overview = data;
       renderRows(box, data.history || []);
     } catch (error) {
@@ -1041,29 +1074,60 @@
     busy(button, true, t("Checking…"));
     try {
       var to = $("send-to").value.trim();
+      var toAddress = core().parseAddress(to);
       var amount = parseQsc($("send-amount").value);
       var feeText = $("send-fee").value.trim();
-      var fee = feeText ? parseQsc(feeText) : 0n;
+      var userFee = feeText ? parseQsc(feeText) : null;
       if (amount <= 0n) throw new Error(t("Enter an amount above 0."));
-      if (fee < 0n) throw new Error(t("The fee cannot be negative."));
+
+      /* Fresh account state binds the expected nonce and balance. */
+      var overview = await api("/api/overview", { address: state.session.address });
+      var account = overview.account || {};
+      var expectedNonce = BigInt(account.nonce || 0) + 1n;
+      var balance = BigInt(account.balance || 0);
+
       var prepared = await api("/api/transfer/prepare", {
         pk: state.session.pk,
         from: state.session.address,
         to: to,
-        amount: Number(amount),
-        fee: Number(fee)
+        amount: amount.toString(),
+        fee: (userFee || 0n).toString()
       });
-      var total = amount + BigInt(prepared.fee || 0);
-      if (prepared.balance != null && total > BigInt(prepared.balance)) {
+      /* Fee cap: exactly the user's fee when set; otherwise the relay may
+       * charge the network minimum, bounded so it cannot inflate the fee. */
+      var feeCap;
+      if (userFee !== null) {
+        feeCap = userFee;
+      } else {
+        var minimum = BigInt(prepared.base_fee || 0) *
+          (BigInt(prepared.size || 0) + 4n);
+        feeCap = minimum * 4n;
+        if (feeCap < 1000000n) feeCap = 1000000n;
+        if (feeCap > SHOR) feeCap = SHOR;
+      }
+      var intent = {
+        fromAddress: core().parseAddress(state.session.address),
+        publicKey: core().hexToBytes(state.session.pk),
+        scheme: state.session.scheme,
+        toAddress: toAddress,
+        amount: amount,
+        feeCap: feeCap,
+        expectedNonce: expectedNonce
+      };
+      /* Decode and verify every field + recompute the signable hash.
+       * Throws (and nothing is signed) on any substitution. */
+      var verified = core().verifyPreparedTransfer(prepared, intent);
+      var total = amount + verified.fee;
+      if (total > balance) {
         throw new Error(tf("Not enough balance. Total is {total} QSC.", { total: formatQsc(total) }));
       }
-      state.pending = { prepared: prepared, to: to, amount: amount };
+      state.pending = { prepared: prepared, intent: intent, verified: verified, to: to, amount: amount };
       $("confirm-from").textContent = state.session.address;
-      $("confirm-to").textContent = to;
-      $("confirm-amount").textContent = formatQsc(amount, 9) + " QSC";
-      $("confirm-fee").textContent = formatQsc(BigInt(prepared.fee || 0), 9) + " QSC";
+      $("confirm-to").textContent = core().addressToString(verified.toAddress);
+      $("confirm-amount").textContent = formatQsc(verified.amount, 9) + " QSC";
+      $("confirm-fee").textContent = formatQsc(verified.fee, 9) + " QSC";
       $("confirm-total").textContent = formatQsc(total, 9) + " QSC";
-      $("confirm-nonce").textContent = String(prepared.nonce);
+      $("confirm-nonce").textContent = verified.nonce.toString();
       $("send-form").hidden = true;
       $("send-confirm").hidden = false;
     } catch (error) {
@@ -1080,6 +1144,10 @@
     busy(button, true, t("Signing…"));
     try {
       var prepared = state.pending.prepared;
+      /* Re-verify immediately before signing; sign only the locally
+       * recomputed hash, never the relay's word for it. */
+      var verified = core().verifyPreparedTransfer(prepared, state.pending.intent);
+      var hashHex = core().bytesToHex(verified.hash);
       var scheme = state.session.scheme;
       var signature;
       if (scheme === "slh_dsa_sha2_256s") {
@@ -1087,12 +1155,12 @@
           throw new Error(t("The SLH-DSA signer did not load. Reload the page."));
         }
         var full = await window.sphincs.signDetached(
-          hexToBytes(prepared.hash), hexToBytes(state.session.sk));
+          verified.hash, hexToBytes(state.session.sk));
         if (full.length === 29794) full = full.subarray(2);
         signature = bytesToHex(full);
       } else {
         if (!window.QSCPQ) throw new Error(t("The signer did not load. Reload the page."));
-        signature = window.QSCPQ.sign(scheme, prepared.hash, state.session.sk);
+        signature = window.QSCPQ.sign(scheme, hashHex, state.session.sk);
       }
       var result = await api("/api/transfer/submit", {
         tx: prepared.tx,
@@ -1146,13 +1214,13 @@
     banner($("settings-secret"), "");
   }
 
-  function revealSecret() {
+  async function revealSecret() {
     banner($("settings-secret"), "");
     var pass = window.prompt(t("Enter the passphrase to show the secret key."));
     if (!pass) return;
     try {
-      var secret = decryptSecret(state.vault.enc, pass);
-      banner($("settings-secret"), tf("Secret key: {key}", { key: secret }));
+      var decrypted = await decryptSecret(state.vault.enc, pass, false);
+      banner($("settings-secret"), tf("Secret key: {key}", { key: decrypted.secret }));
     } catch (error) {
       banner($("settings-secret"), userError(error));
     }
