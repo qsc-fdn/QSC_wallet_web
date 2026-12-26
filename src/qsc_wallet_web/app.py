@@ -21,20 +21,29 @@ Run:
 
 The node must accept gRPC on that address. The browser never talks to the node
 directly; it only talks to this app.
+
+Chain pinning: the relay signs for exactly one chain, pinned by configuration
+(``--chain-id-hex`` / ``QSC_WALLET_CHAIN_ID_HEX``, defaulting to QSC mainnet).
+Prepare/submit always use the configured pin, never a value claimed by the
+node or derived from relay-local genesis files, and refuse to proceed when
+the node's own genesis (``GetBlockByNumber(0)``) does not reproduce the pin.
+Pointing the relay at a devnet/testnet therefore requires explicitly pinning
+that network's chain_id; there is no auto-detection to fall back to.
 """
 import argparse
 import base64
+import hashlib
 import os
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from pathlib import Path
 
 import grpc
 from flask import Flask, jsonify, request, send_from_directory
 from waitress import serve
+from werkzeug.exceptions import HTTPException
 
-from qsc.core import chainid
 from qsc.core.txs.Transaction import (Transaction,
                                       scheme_tag_activation_height,
                                       tx_version_at)
@@ -51,6 +60,75 @@ RPC_TIMEOUT = int(os.environ.get("QSC_RPC_TIMEOUT", "15"))
 RPC_RETRIES = max(1, int(os.environ.get("QSC_RPC_RETRIES", "2")))
 MAX_PAGE_ITEMS = 50
 MAX_AMOUNT = 1 << 62
+
+# QSC mainnet chain_id (82 bytes): genesis_prev_headerhash (the 50-byte
+# "in the middle of every difficulty lies opportunity") concatenated with the
+# genesis header hash d87c2551...0977f7, chain_id_activation_height 0. This
+# is public network identity, not a secret; it is pinned here so the relay
+# can never be talked into signing for another chain by its node.
+MAINNET_CHAIN_ID_HEX = (
+    "696e20746865206d6964646c65206f6620657665727920646966666963756c747920"
+    "6c696573206f70706f7274756e697479"
+    "d87c255152c7100a42ede40210c61c94574087fe48ec18e3dc7778af7a0977f7")
+MAINNET_CHAIN_ID = bytes.fromhex(MAINNET_CHAIN_ID_HEX)
+CHAIN_ID_ENV = "QSC_WALLET_CHAIN_ID_HEX"
+NETWORK_NAME_ENV = "QSC_WALLET_NETWORK_NAME"
+# How long a successful node-genesis check is trusted before re-verifying.
+# Genesis is immutable, so this only bounds how long a node swapped behind
+# the relay could go unnoticed; it also keeps the (rate-limited on the node)
+# GetBlockByNumber call off the per-transaction path.
+CHAIN_CHECK_TTL = 300
+# Envelope v2 transaction hash is Keccak-512.
+TXHASH_SIZE = 64
+TX_VERSION_REQUIRED = 2
+
+
+class NodeRefusal(Exception):
+    """Refuse (502): node chain mismatch or substituted node transaction."""
+
+
+def parse_chain_id(value):
+    """Parse a configured chain_id (hex string or bytes), failing closed."""
+    if isinstance(value, (bytes, bytearray)):
+        chain_id = bytes(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if text.lower().startswith("0x"):
+            text = text[2:]
+        try:
+            chain_id = bytes.fromhex(text)
+        except ValueError:
+            raise ValueError("chain_id must be hex") from None
+    else:
+        raise ValueError("chain_id must be hex")
+    if not 32 <= len(chain_id) <= 256:
+        raise ValueError("chain_id must be 32-256 bytes")
+    return chain_id
+
+
+def resolve_chain_config(chain_id=None, network_name=None):
+    """Configured pin: explicit argument, then environment, then mainnet.
+
+    An invalid configured value raises instead of silently falling back to
+    mainnet, which would sign for the wrong chain.
+    """
+    if chain_id is None:
+        chain_id = os.environ.get(CHAIN_ID_ENV) or None
+    pinned = MAINNET_CHAIN_ID if chain_id is None else parse_chain_id(chain_id)
+    if network_name is None:
+        network_name = os.environ.get(NETWORK_NAME_ENV) or None
+    if network_name is None:
+        network_name = "mainnet" if pinned == MAINNET_CHAIN_ID else "custom"
+    network_name = str(network_name).strip()
+    if (not network_name or len(network_name) > 32
+            or not all(c.isalnum() or c in "-_" for c in network_name)):
+        raise ValueError("invalid network name")
+    return pinned, network_name
+
+
+def chain_id_fingerprint(chain_id):
+    """Short public fingerprint of a chain_id, for display/config."""
+    return hashlib.sha256(bytes(chain_id)).hexdigest()[:16]
 
 # RESOURCE_EXHAUSTED is the node asking for less load; retrying it (the old
 # behaviour) amplifies exactly the overload it reports.
@@ -73,7 +151,7 @@ CREATE_SCHEMES = tuple(s for s in ("ml_dsa_44", "ml_dsa_65", "ml_dsa_87",
 
 STATIC_FILES = ("index.html", "manifest.webmanifest", "sw.js")
 ASSET_CACHE = ("styles.css", "app.js", "i18n.js", "bip39.js", "qsc_core.js",
-               "qsc_pq.js", "sphincs.js", "qrcode.js")
+               "qsc_pq.js", "sphincs.js", "qrcode.js", "chain_config.js")
 
 
 def rpc_call(fn, *args, **kwargs):
@@ -116,14 +194,73 @@ def _parse_amount(value, field):
 
 
 def _decode_address(text):
-    """Read a Q address or a hex address. The app uses 64-byte addresses."""
-    value = str(text or "").strip()
-    if value.lower().startswith("q"):
-        value = value[1:]
-    address = bytes.fromhex(value)
-    if len(address) not in (32, 64):
-        raise ValueError("address must be 32 or 64 bytes")
-    return address
+    """Read a canonical Q address, verifying its QIP-55 checksum.
+
+    Only the ``Q`` + 128-hex form is accepted: unprefixed hex, lowercase
+    ``q``, and short (32-byte) forms are rejected, as is any mixed-case
+    spelling whose casing does not match the checksum exactly. All-lower
+    and all-upper hex carry no checksum and are accepted (the response is
+    always re-encoded in canonical mixed case).
+    """
+    if not isinstance(text, str):
+        raise ValueError("invalid address")
+    return address_from_string(text.strip())
+
+
+def _signed_tx_size(tx, signature_size):
+    """Size of the transaction as it will exist once signed.
+
+    The node's base-fee rule is ``fee >= base_fee * signed_size`` with the
+    signature and transaction hash included, so fee sizing must account for
+    both fields (plus their protobuf tag/length overhead), not just the
+    unsigned body the node built.
+    """
+    pb = qsc_pb2.Transaction()
+    pb.CopyFrom(tx.pbdata)
+    pb.signature = bytes(signature_size)
+    pb.transaction_hash = bytes(TXHASH_SIZE)
+    return pb.ByteSize()
+
+
+class _RateLimiter:
+    """Per-key sliding-window limiter with bounded memory.
+
+    Expired hits are pruned for the key being checked, and once the table
+    grows past ``max_keys`` every key is swept and keys left empty are
+    evicted, so one entry per (IP, path) is not kept forever.
+    """
+
+    def __init__(self, window=60, max_keys=10000):
+        self.window = window
+        self.max_keys = max_keys
+        self.hits = {}
+        self.lock = threading.Lock()
+
+    def _prune(self, key, now):
+        hits = self.hits.get(key)
+        if hits is None:
+            return None
+        while hits and hits[0] <= now - self.window:
+            hits.popleft()
+        return hits
+
+    def _evict_expired(self, now):
+        for key in list(self.hits):
+            if not self._prune(key, now):
+                del self.hits[key]
+
+    def allow(self, key, limit, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            hits = self._prune(key, now)
+            if hits is None:
+                hits = self.hits[key] = deque()
+            if len(hits) >= limit:
+                return False
+            hits.append(now)
+            if len(self.hits) > self.max_keys:
+                self._evict_expired(now)
+            return True
 
 
 def _qsc(shor):
@@ -243,7 +380,58 @@ def _name_signature_scheme(tx, pk, height):
     return scheme
 
 
-def create_app(stub, endpoint_text="127.0.0.1:19009"):
+def create_app(stub, endpoint_text="127.0.0.1:19009", chain_id=None,
+               network_name=None):
+    # Raises on an invalid configured pin: fail closed at startup rather
+    # than sign for an unintended chain.
+    pinned_chain_id, pinned_network = resolve_chain_config(chain_id,
+                                                           network_name)
+    chain_check = {"verified_at": None}
+    chain_check_lock = threading.Lock()
+
+    def verify_node_chain():
+        """Refuse unless the node's genesis reproduces the configured pin.
+
+        The node API exposes no chain_id field, so the identity is
+        derived the same way the node derives it (qsc.core.chainid):
+        ``genesis_prev_headerhash || genesis_header_hash``. The first
+        half is the node's configured ``genesis_prev_headerhash``, which
+        the node reports as NodeInfo.network_id (qsc.core.qrlnode sets
+        ``info.network_id = config.user.genesis_prev_headerhash``); the
+        second is genesis block 0's ``hash_header`` via
+        GetBlockByNumber(0). Block 0's ``hash_header_prev`` field is a
+        different value (e.g. b"QSC Tutorial Devnet" on the tutorial
+        devnet, whose signing chain_id still starts with the configured
+        prev-headerhash) and must not be used here: pinning the true
+        devnet chain_id was refused, and pinning prev||hash would have
+        signed for a chain the node rejects. A node that cannot produce
+        its genesis/network_id, or whose identity differs from the pin,
+        is refused. Success is cached for CHAIN_CHECK_TTL.
+        """
+        now = time.monotonic()
+        with chain_check_lock:
+            verified_at = chain_check["verified_at"]
+            if verified_at is not None and now - verified_at < CHAIN_CHECK_TTL:
+                return
+        try:
+            resp = rpc_call(stub.GetBlockByNumber,
+                            qsc_pb2.GetBlockByNumberReq(block_number=0))
+            header = resp.block.header
+            info = rpc_call(stub.GetNodeState,
+                            qsc_pb2.GetNodeStateReq()).info
+            network_id = str(getattr(info, "network_id", "") or "")
+        except AttributeError:
+            raise NodeRefusal(
+                "node does not expose its genesis block") from None
+        node_chain_id = network_id.encode() + bytes(header.hash_header)
+        if (int(header.block_number) != 0 or not bytes(header.hash_header)
+                or not network_id
+                or node_chain_id != pinned_chain_id):
+            raise NodeRefusal(
+                "node chain does not match the configured network")
+        with chain_check_lock:
+            chain_check["verified_at"] = time.monotonic()
+
     here = Path(__file__).resolve().parent
     static_dir = here / "static"
     # Flask's own static route would take over /assets and answer 404 for the
@@ -277,7 +465,11 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
         if name not in ASSET_CACHE:
             return jsonify({"error": "not found"}), 404
         # A short cache keeps an update from being served stale for a day.
-        return send_from_directory(static_dir / "assets", name, max_age=300)
+        # The build-time chain pin is never cached: a stale pin after a
+        # network switch would (fail-safely) disable sending.
+        return send_from_directory(
+            static_dir / "assets", name,
+            max_age=0 if name == "chain_config.js" else 300)
 
     @app.get("/assets/icons/<path:name>")
     def icon(name):
@@ -288,24 +480,36 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
     @app.get("/api/config")
     def api_config():
         # The node endpoint is operator infrastructure; the browser does not
-        # need it and it is not disclosed.
+        # need it and it is not disclosed. The network name and chain_id are
+        # public identity, disclosed so the browser can pin/display them.
         return jsonify({
             "version": APP_VERSION,
             "schemes": list(CREATE_SCHEMES),
+            "network": pinned_network,
+            "chain_id": pinned_chain_id.hex(),
+            "chain_id_fingerprint": chain_id_fingerprint(pinned_chain_id),
         })
 
     @app.post("/api/overview")
     def api_overview():
         # POST body, not a query string: addresses must not land in proxy
         # and server access logs next to client IPs.
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "invalid request body"}), 400
         try:
             address = _decode_address(data.get("address", ""))
         except Exception:
             return jsonify({"error": "invalid address"}), 400
         try:
+            # Balances from a node on another chain must not be presented
+            # as this network's.
+            verify_node_chain()
             node = _node_status(stub)
             account = _account_state(stub, address)
+        except NodeRefusal:
+            return jsonify({"error": "the node is on a different chain "
+                                     "than this wallet is configured for"}), 502
         except Exception as exc:
             # Never mask a failed read as a zero balance.
             return jsonify({"error": _friendly_rpc(exc)}), 502
@@ -321,6 +525,8 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
             row["amount"] = str(row["amount"])
         payload = {
             "address": address_to_string(address),
+            "network": pinned_network,
+            "chain_id_fingerprint": chain_id_fingerprint(pinned_chain_id),
             "node": node,
             "account": account,
             "history": rows,
@@ -332,10 +538,14 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
     @app.post("/api/transfer/prepare")
     def transfer_prepare():
         try:
-            data = request.get_json(silent=True) or {}
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                raise ValueError("invalid request body")
             pk = bytes.fromhex(str(data.get("pk", "")).replace("0x", ""))
-            if len(pk) not in (64, 1312, 1952, 2592):
+            scheme = scheme_from_public_key(pk)
+            if scheme is None:
                 raise ValueError("unsupported public key size")
+            signature_size = SLHDSA_SCHEMES[scheme].SIGNATURE_SIZE
             to_addr = address_from_string(str(data.get("to", "")))
             amount = _parse_amount(data.get("amount", 0), "amount")
             fee = _parse_amount(data.get("fee", 0), "fee")
@@ -346,11 +556,21 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
             if given_from and address_from_string(str(given_from)) != from_addr:
                 raise ValueError("from address does not match the public key")
 
+            # Pin first: never prepare a signature for a node on another
+            # chain, and always sign for the configured pin below.
+            verify_node_chain()
             info = rpc_call(stub.GetNodeState, qsc_pb2.GetNodeStateReq()).info
             if int(info.state) != qsc_pb2.NodeInfo.SYNCED:
                 return jsonify({"error": "the node is not synced yet"}), 503
             height = int(info.block_height) + 1
+            if tx_version_at(height) != TX_VERSION_REQUIRED:
+                return jsonify(
+                    {"error": "transaction envelope v2 is not active yet"}), 503
             base_fee = int(getattr(info, "base_fee", 0) or 0)
+            state = rpc_call(stub.GetAddressState,
+                             qsc_pb2.GetAddressStateReq(address=from_addr)).state
+            balance = int(state.balance)
+            expected_nonce = int(state.nonce) + 1
 
             def build(requested_fee):
                 req = qsc_pb2.TransferCoinsReq(
@@ -359,39 +579,79 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
                 resp = rpc_call(stub.TransferCoins, req)
                 built = Transaction.from_pbdata(
                     resp.extended_transaction_unsigned.tx)
-                built._data.version = tx_version_at(height)
+                built._data.version = TX_VERSION_REQUIRED
                 _name_signature_scheme(built, pk, height)
+                # The node builds the unsigned tx; verify it is exactly the
+                # transfer that was asked for -- fee and nonce included --
+                # before handing it to the browser (which verifies again
+                # before signing). A substituted fee is refused, not
+                # passed through for the browser cap to catch.
+                if (bytes(built.master_addr) or bytes(built.PK) != pk
+                        or [bytes(a) for a in built.addrs_to] != [to_addr]
+                        or [int(a) for a in built.amounts] != [amount]
+                        or bytes(built.message_data)
+                        or int(built.fee) != requested_fee
+                        or int(built.nonce) not in (0, expected_nonce)):
+                    raise NodeRefusal(
+                        "the node returned a different transaction")
+                built._data.nonce = expected_nonce
+                if int(built.nonce) != expected_nonce:
+                    raise NodeRefusal(
+                        "the node returned a different transaction")
                 return built
 
-            tx = build(fee)
-            if base_fee and int(tx.fee) < base_fee * int(tx.size):
-                tx = build(base_fee * (int(tx.size) + 4))
-            # The node builds the unsigned tx; verify it is exactly the
-            # transfer that was asked for before handing it to the browser
-            # (which verifies again before signing).
-            if (bytes(tx.master_addr) or bytes(tx.PK) != pk
-                    or [bytes(a) for a in tx.addrs_to] != [to_addr]
-                    or [int(a) for a in tx.amounts] != [amount]
-                    or bytes(tx.message_data)):
+            # Fee fixed point: the node requires fee >= base_fee *
+            # signed_size, and raising the fee can itself grow the signed
+            # size (fee varint), so iterate until the fee covers the size
+            # of the transaction that carries it. A user fee already at or
+            # above the minimum is kept exactly; a lower one (including
+            # the blank-fee 0) is bumped to the minimum, which the browser
+            # shows on the confirm screen.
+            requested_fee = fee
+            tx = None
+            signed_size = 0
+            for _attempt in range(8):
+                if requested_fee > MAX_AMOUNT:
+                    return jsonify({"error":
+                                    "insufficient funds: the minimum fee "
+                                    "alone exceeds any payable amount"}), 400
+                tx = build(requested_fee)
+                signed_size = _signed_tx_size(tx, signature_size)
+                required_fee = base_fee * signed_size
+                if requested_fee >= required_fee:
+                    break
+                requested_fee = required_fee
+            else:
+                return jsonify(
+                    {"error": "could not size the transaction fee"}), 502
+            if int(tx.fee) != requested_fee or int(tx.fee) < base_fee * signed_size:
                 return jsonify(
                     {"error": "the node returned a different transaction"}), 502
-            state = rpc_call(stub.GetAddressState,
-                             qsc_pb2.GetAddressStateReq(address=from_addr)).state
-            tx._data.nonce = int(state.nonce) + 1
-            chain_id = chainid.signing_chain_id(height)
-            signable = tx.get_signable_hash(chain_id)
+            if amount + int(tx.fee) > balance:
+                return jsonify({"error":
+                                "insufficient funds: amount + fee is %d shor "
+                                "but the balance is %d shor"
+                                % (amount + int(tx.fee), balance)}), 400
+            signable = tx.get_signable_hash(pinned_chain_id)
             return jsonify({
                 "tx": base64.b64encode(tx.pbdata.SerializeToString()).decode("ascii"),
                 "hash": signable.hex(),
-                "chain_id": bytes(chain_id).hex(),
+                "chain_id": pinned_chain_id.hex(),
+                "network": pinned_network,
+                "chain_id_fingerprint": chain_id_fingerprint(pinned_chain_id),
                 "height": height,
                 "from": address_to_string(from_addr),
                 "nonce": str(int(tx.nonce)),
                 "fee": str(int(tx.fee)),
                 "size": int(tx.size),
+                "signed_size": signed_size,
                 "base_fee": str(base_fee),
-                "balance": str(int(state.balance)),
+                "balance": str(balance),
             })
+        except HTTPException:
+            raise
+        except NodeRefusal as exc:
+            return jsonify({"error": str(exc)}), 502
         except Exception as exc:
             if isinstance(exc, grpc.RpcError):
                 return jsonify({"error": _friendly_rpc(exc)}), 502
@@ -400,14 +660,21 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
     @app.post("/api/transfer/submit")
     def transfer_submit():
         try:
-            data = request.get_json(silent=True) or {}
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                raise ValueError("invalid request body")
             pb = qsc_pb2.Transaction()
             pb.ParseFromString(base64.b64decode(
                 str(data.get("tx", "")), validate=True))
             tx = Transaction.from_pbdata(pb)
-            # Only plain transfers this wallet prepared may be relayed.
+            # Only plain v2 transfers this wallet prepared may be relayed.
+            # The v1 (SHA-256) envelope is a downgrade at current height
+            # and is rejected here, not left for the node to sort out.
             if tx.type != "transfer" or bytes(tx.master_addr):
                 raise ValueError("only transfer transactions can be submitted")
+            if int(tx.version) != TX_VERSION_REQUIRED:
+                raise ValueError(
+                    "only transaction envelope v2 can be submitted")
             scheme = scheme_from_public_key(bytes(tx.PK))
             if scheme is None:
                 raise ValueError("unsupported public key")
@@ -417,11 +684,16 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
                 str(data.get("signature", "")).replace("0x", ""))
             if len(signature) != SLHDSA_SCHEMES[scheme].SIGNATURE_SIZE:
                 raise ValueError("invalid signature length")
+            if bytes(tx.signature) and bytes(tx.signature) != signature:
+                raise ValueError("transaction already carries a signature")
             tx._data.signature = signature
-            info = rpc_call(stub.GetNodeState, qsc_pb2.GetNodeStateReq()).info
-            height = int(info.block_height) + 1
-            chain_id = chainid.signing_chain_id(height)
-            tx._data.transaction_hash = tx.generate_txhash(chain_id)
+            # Same pin as prepare: never push a signature bound to another
+            # chain through a node that is not on the configured chain.
+            verify_node_chain()
+            txhash = tx.generate_txhash(pinned_chain_id)
+            if len(txhash) != TXHASH_SIZE:
+                raise ValueError("unexpected transaction hash size")
+            tx._data.transaction_hash = txhash
             # No retry: a repeated push of the same signed tx is at best
             # noise and at worst a duplicate-submission confusion.
             resp = rpc_call(stub.PushTransaction,
@@ -429,19 +701,31 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
                                 transaction_signed=tx.pbdata),
                             retries=1)
             code = qsc_pb2.PushTransactionResp.ResponseCode.Name(resp.error_code)
+            # Report the txhash computed here under the pin, never the
+            # node's claim alone: a SUBMITTED reply whose hash is missing
+            # or different is not a success the browser may display.
+            if code == "SUBMITTED" and bytes(resp.tx_hash) != txhash:
+                return jsonify(
+                    {"error": "the node returned an unexpected txhash"}), 502
             return jsonify({
                 "code": code,
                 "description": resp.error_description,
-                "txhash": bytes(resp.tx_hash).hex(),
+                "txhash": txhash.hex(),
                 "submitted": code == "SUBMITTED",
+                "network": pinned_network,
+                "chain_id_fingerprint": chain_id_fingerprint(pinned_chain_id),
             })
+        except HTTPException:
+            raise
+        except NodeRefusal as exc:
+            return jsonify({"error": str(exc)}), 502
         except Exception as exc:
             if isinstance(exc, grpc.RpcError):
                 return jsonify({"error": _friendly_rpc(exc)}), 502
             return jsonify({"error": str(exc)}), 400
 
-    rate_hits = defaultdict(deque)
-    rate_lock = threading.Lock()
+    rate_limiter = _RateLimiter()
+    app.rate_limiter = rate_limiter
     trust_proxy = os.environ.get("QSC_TRUST_PROXY") == "1"
 
     def client_key():
@@ -455,26 +739,19 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
 
     @app.before_request
     def protect_api():
-        if request.path.startswith("/api/"):
-            limit = RATE_LIMITS.get(request.path, 60)
-            now = time.monotonic()
-            key = (client_key(), request.path)
-            with rate_lock:
-                hits = rate_hits[key]
-                while hits and hits[0] <= now - 60:
-                    hits.popleft()
-                if len(hits) >= limit:
-                    return jsonify(
-                        {"error": "too many requests. Try again shortly."}), 429
-                hits.append(now)
-                if len(rate_hits) > 10000:
-                    for stale in [k for k, v in rate_hits.items() if not v]:
-                        del rate_hits[stale]
-        if request.method == "POST" and request.path.startswith("/api/"):
+        if not request.path.startswith("/api/"):
+            return None
+        # CSRF check before rate counting: cross-site posts from a victim
+        # browser must not burn the victim's rate budget.
+        if request.method == "POST":
             # A custom header makes cross-site form posts fail. The API has no
             # cookies or sessions, so a CSRF token would add nothing.
             if request.headers.get("X-QSC-Wallet") != "1":
                 return jsonify({"error": "missing request header"}), 403
+        limit = RATE_LIMITS.get(request.path, 60)
+        if not rate_limiter.allow((client_key(), request.path), limit):
+            return jsonify(
+                {"error": "too many requests. Try again shortly."}), 429
         return None
 
     @app.after_request
@@ -506,23 +783,37 @@ def create_app(stub, endpoint_text="127.0.0.1:19009"):
     return app
 
 
-def parse_arguments():
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(
         description="Mobile-first QSC wallet (keys stay in the browser)")
     parser.add_argument("--rpc-host", default=DEFAULT_RPC_HOST)
     parser.add_argument("--rpc-port", type=int, default=DEFAULT_RPC_PORT)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
-    return parser.parse_args()
+    parser.add_argument(
+        "--chain-id-hex", default=None,
+        help="pin the relay to this chain_id (hex); default is QSC "
+             "mainnet, or $QSC_WALLET_CHAIN_ID_HEX. Required to serve a "
+             "devnet/testnet node.")
+    parser.add_argument(
+        "--network-name", default=None,
+        help="network name shown to the browser (default: mainnet for "
+             "the mainnet pin, otherwise custom; or "
+             "$QSC_WALLET_NETWORK_NAME)")
+    return parser.parse_args(argv)
 
 
 def main():
     args = parse_arguments()
     from qsc.core.misc.grpc_config import channel
     channel = channel("%s:%d" % (args.rpc_host, args.rpc_port))
-    app = create_app(
-        qsc_pb2_grpc.PublicAPIStub(channel),
-        endpoint_text="%s:%d" % (args.rpc_host, args.rpc_port))
+    try:
+        app = create_app(
+            qsc_pb2_grpc.PublicAPIStub(channel),
+            endpoint_text="%s:%d" % (args.rpc_host, args.rpc_port),
+            chain_id=args.chain_id_hex, network_name=args.network_name)
+    except ValueError as exc:
+        raise SystemExit("invalid chain configuration: %s" % exc) from None
     if args.bind not in ("127.0.0.1", "::1", "localhost"):
         print("warning: binding %s exposes the relay on plain HTTP; "
               "put it behind HTTPS" % args.bind)

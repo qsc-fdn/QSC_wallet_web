@@ -24,6 +24,53 @@
   var PK_LEN = { slh_dsa_sha2_256s: 64, ml_dsa_44: 1312, ml_dsa_65: 1952, ml_dsa_87: 2592 };
   var SK_LEN = { slh_dsa_sha2_256s: 128, ml_dsa_44: 2560, ml_dsa_65: 4032, ml_dsa_87: 4896 };
 
+  /* Pinned mainnet chain_id (82 bytes, verified against mainnet genesis).
+   * A prepared transaction is only signed for exactly this chain unless the
+   * caller passes intent.expectedChainId from local/build-time config
+   * (devnet builds). A relay-supplied chain_id is never trusted on its own:
+   * it must equal the pin, or signing is refused. This stops a lying relay
+   * harvesting signatures replayable on another chain. */
+  var MAINNET_CHAIN_ID =
+    "696e20746865206d6964646c65206f6620657665727920646966666963756c747920" +
+    "6c696573206f70706f7274756e697479d87c255152c7100a42ede40210c61c94574" +
+    "087fe48ec18e3dc7778af7a0977f7";
+
+  /* Blank-fee cap, from local constants only (never relay base_fee/size,
+   * which a lying relay could inflate to raise its own cap). 0.01 QSC is
+   * orders of magnitude above a plausible base_fee*signed_size for these
+   * schemes, while bounding blank-fee loss; small payments are further
+   * bounded to 5% of the amount, with a 0.001 QSC floor so a tiny payment
+   * can still pay a real network fee. A user-entered fee cap is unchanged. */
+  var BLANK_FEE_CAP_MAX = 10000000n; /* 0.01 QSC in shor */
+  var BLANK_FEE_CAP_MIN = 1000000n;  /* 0.001 QSC in shor */
+  function blankFeeCap(amountShor) {
+    var amount = BigInt(amountShor);
+    var byAmount = amount / 20n; /* 5% */
+    var cap = byAmount > BLANK_FEE_CAP_MIN ? byAmount : BLANK_FEE_CAP_MIN;
+    return cap > BLANK_FEE_CAP_MAX ? BLANK_FEE_CAP_MAX : cap;
+  }
+
+  function normalizeChainId(value) {
+    var s = String(value || "").trim().replace(/^0x/i, "").toLowerCase();
+    return /^[0-9a-f]+$/.test(s) && s.length % 2 === 0 ? s : "";
+  }
+
+  /* Short human-checkable fingerprint of a chain_id for the confirm screen.
+   * Same definition as the relay's chain_id_fingerprint (app.py):
+   * SHA-256(chain_id) first 16 hex chars, so the confirm screen can be
+   * compared against /api/config. (It previously showed a truncated
+   * chain_id, a different value under the same name.) */
+  function chainFingerprint(chainIdHex) {
+    var s = normalizeChainId(chainIdHex);
+    if (!s) return "";
+    return bytesToHex(sha256(hexToBytes(s))).slice(0, 16);
+  }
+
+  /* v2 txhash is Keccak-512: 64 bytes, 128 hex chars. */
+  function isValidTxHash(value) {
+    return /^[0-9a-fA-F]{128}$/.test(String(value || "").trim().replace(/^0x/i, ""));
+  }
+
   /* ---------------- byte helpers ---------------- */
 
   function hexToBytes(hex) {
@@ -374,18 +421,27 @@
    * caller explicitly allows it, and are reported via `legacy: true`. */
 
   var QSCW2_MAGIC = utf8("QSCW2");
+  var QSCW3_MAGIC = utf8("QSCW3");
   var PBKDF2_NEW = 600000;
   var PBKDF2_OLD = 200000;
+  var MIN_PASSPHRASE_LEN = 12;
 
-  async function vaultKey(passphrase, salt, iterations, usages) {
+  async function vaultKey(passphrase, salt, iterations, usages, rawUtf8) {
+    /* New writes and current reads use NFKC. Historical node/Android 200k
+     * files were keyed with the raw UTF-8 passphrase, so decrypt also tries
+     * the raw form at 200k (see decryptSecret). */
+    var text = rawUtf8 ? String(passphrase) : String(passphrase).normalize("NFKC");
     var material = await global.crypto.subtle.importKey(
-      "raw", utf8(passphrase.normalize("NFKC")), "PBKDF2", false, ["deriveKey"]);
+      "raw", utf8(text), "PBKDF2", false, ["deriveKey"]);
     return global.crypto.subtle.deriveKey(
       { name: "PBKDF2", salt: salt, iterations: iterations, hash: "SHA-256" },
       material, { name: "AES-GCM", length: 256 }, false, usages);
   }
 
   async function encryptSecret(hexSecret, passphrase) {
+    if (!passphrase || String(passphrase).length < MIN_PASSPHRASE_LEN) {
+      throw new Error("Use a passphrase of at least 12 characters.");
+    }
     var salt = new Uint8Array(16);
     var nonce = new Uint8Array(12);
     global.crypto.getRandomValues(salt);
@@ -397,10 +453,22 @@
     return bytesToB64(concat([QSCW2_MAGIC, salt, nonce, new Uint8Array(body)]));
   }
 
+  /* QSCW3 (node/Android) is recognised explicitly and refused: it must
+   * never fall through to the unauthenticated legacy-CTR path. */
+  function isUnsupportedPayload(payload) {
+    try {
+      var raw = b64ToBytes(payload);
+      return equalBytes(raw.subarray(0, 5), QSCW3_MAGIC);
+    } catch (e) {
+      return false;
+    }
+  }
+
   function isLegacyPayload(payload) {
     try {
       var raw = b64ToBytes(payload);
-      return !equalBytes(raw.subarray(0, 5), QSCW2_MAGIC);
+      return !equalBytes(raw.subarray(0, 5), QSCW2_MAGIC) &&
+        !equalBytes(raw.subarray(0, 5), QSCW3_MAGIC);
     } catch (e) {
       return false;
     }
@@ -413,20 +481,33 @@
     try { raw = b64ToBytes(payload); } catch (e) {
       throw new Error("Wrong passphrase or damaged key.");
     }
+    if (equalBytes(raw.subarray(0, 5), QSCW3_MAGIC)) {
+      throw new Error("This is a QSCW3 wallet file, which this wallet does not " +
+        "support yet. Open it in the app that created it and export the secret " +
+        "key or recovery phrase instead.");
+    }
     if (equalBytes(raw.subarray(0, 5), QSCW2_MAGIC)) {
       var body = raw.subarray(5);
       if (body.length < 16 + 12 + 16) throw new Error("Wrong passphrase or damaged key.");
       var salt = body.subarray(0, 16);
       var nonce = body.subarray(16, 28);
       var ciphertext = body.subarray(28);
-      var iterations = [PBKDF2_NEW, PBKDF2_OLD];
-      for (var i = 0; i < iterations.length; i++) {
+      /* 600k NFKC (current), 200k NFKC (historical web), then 200k raw
+       * UTF-8 (historical node/Android, e.g. decomposed-unicode passphrases
+       * that NFKC would change). */
+      var attempts = [
+        { iterations: PBKDF2_NEW, rawUtf8: false },
+        { iterations: PBKDF2_OLD, rawUtf8: false },
+        { iterations: PBKDF2_OLD, rawUtf8: true }
+      ];
+      for (var i = 0; i < attempts.length; i++) {
         try {
-          var key = await vaultKey(passphrase, salt, iterations[i], ["decrypt"]);
+          var key = await vaultKey(passphrase, salt, attempts[i].iterations,
+            ["decrypt"], attempts[i].rawUtf8);
           var plain = await global.crypto.subtle.decrypt(
             { name: "AES-GCM", iv: nonce, additionalData: QSCW2_MAGIC }, key, ciphertext);
           return { secret: new TextDecoder().decode(plain), legacy: false };
-        } catch (e) { /* try the historical iteration count */ }
+        } catch (e) { /* try the next historical form */ }
       }
       throw new Error("Wrong passphrase or damaged key.");
     }
@@ -507,25 +588,40 @@
       nonce: 0n, txHash: null, version: 0, schemeId: 0, transfer: null,
       unknownFields: []
     };
+    /* Every top-level field here is scalar (non-repeated). A duplicate is
+     * rejected outright: last-wins decoding would let the bytes we verify
+     * differ from what another parser (e.g. the node) reads. Wrong wire
+     * types are likewise malformed, not coerced. */
+    var seen = {};
     decodeFields(txBytes).forEach(function (field) {
+      if (seen[field.number]) {
+        throw new Error("prepared transaction has duplicate fields");
+      }
+      seen[field.number] = true;
+      function needWire(wire) {
+        if (field.wire !== wire) throw new Error("malformed transaction");
+      }
       switch (field.number) {
-        case 1: tx.masterAddr = field.bytes; break;
-        case 2: tx.fee = field.value; break;
-        case 3: tx.publicKey = field.bytes; break;
-        case 4: tx.signature = field.bytes; break;
-        case 5: tx.nonce = field.value; break;
-        case 6: tx.txHash = field.bytes; break;
-        case 7: tx.transfer = field.bytes; break;
-        case 32: tx.schemeId = Number(field.value); break;
-        case 33: tx.version = Number(field.value); break;
+        case 1: needWire(2); tx.masterAddr = field.bytes; break;
+        case 2: needWire(0); tx.fee = field.value; break;
+        case 3: needWire(2); tx.publicKey = field.bytes; break;
+        case 4: needWire(2); tx.signature = field.bytes; break;
+        case 5: needWire(0); tx.nonce = field.value; break;
+        case 6: needWire(2); tx.txHash = field.bytes; break;
+        case 7: needWire(2); tx.transfer = field.bytes; break;
+        case 32: needWire(0); tx.schemeId = Number(field.value); break;
+        case 33: needWire(0); tx.version = Number(field.value); break;
         default: tx.unknownFields.push(field.number);
       }
     });
     if (!tx.transfer) throw new Error("prepared transaction is not a transfer");
     var transfer = { addrsTo: [], amounts: [], messageData: new Uint8Array(0) };
+    var seenMessageData = false;
     decodeFields(tx.transfer).forEach(function (field) {
-      if (field.number === 1) transfer.addrsTo.push(field.bytes);
-      else if (field.number === 2) {
+      if (field.number === 1) {
+        if (field.wire !== 2) throw new Error("malformed transaction");
+        transfer.addrsTo.push(field.bytes);
+      } else if (field.number === 2) {
         if (field.wire === 2) { /* packed repeated uint64 */
           var at = 0;
           while (at < field.bytes.length) {
@@ -533,9 +629,16 @@
             transfer.amounts.push(v.value);
             at = v.next;
           }
-        } else transfer.amounts.push(field.value);
-      } else if (field.number === 3) transfer.messageData = field.bytes;
-      else throw new Error("prepared transaction has unexpected transfer fields");
+        } else if (field.wire === 0) transfer.amounts.push(field.value);
+        else throw new Error("malformed transaction");
+      } else if (field.number === 3) {
+        if (field.wire !== 2) throw new Error("malformed transaction");
+        if (seenMessageData) {
+          throw new Error("prepared transaction has duplicate fields");
+        }
+        seenMessageData = true;
+        transfer.messageData = field.bytes;
+      } else throw new Error("prepared transaction has unexpected transfer fields");
     });
     tx.transfer = transfer;
     return tx;
@@ -545,32 +648,80 @@
     return version >= 2 ? keccak512(data) : sha256(data);
   }
 
-  function signableHash(tx, chainId) {
+  function payloadHash(tx) {
     var payloadParts = [tx.masterAddr, u64be(tx.fee), tx.transfer.messageData];
     tx.transfer.addrsTo.forEach(function (addr, i) {
       payloadParts.push(addr, u64be(tx.transfer.amounts[i]));
     });
-    var payloadHash = hashForVersion(concat(payloadParts), tx.version);
+    return hashForVersion(concat(payloadParts), tx.version);
+  }
+
+  function signableHash(tx, chainId) {
     var parts = [utf8("QSC-TX-V2"), chainId, new Uint8Array([1])];
     if (tx.version) parts.push(u32be(tx.version));
-    parts.push(u64be(tx.nonce), payloadHash);
+    parts.push(u64be(tx.nonce), payloadHash(tx));
     if (tx.schemeId) parts.push(u32be(tx.schemeId));
     return hashForVersion(concat(parts), tx.version);
   }
 
+  /* Expected txhash of the signed v2 transfer, computed locally exactly as
+   * QSC-Node Transaction.generate_txhash does for a versioned, scheme-tagged
+   * envelope: Keccak-512(payload_hash || signature || public_key ||
+   * nonce_be64 || scheme_id_be32 || version_be32). The relay's claimed
+   * txhash must equal this; anything else is not our transaction. */
+  function expectedTxHash(tx, signature) {
+    if (!tx || tx.version !== 2 || !tx.schemeId || !tx.publicKey || !signature) {
+      throw new Error("cannot compute txhash for this transaction");
+    }
+    return keccak512(concat([
+      payloadHash(tx), signature, tx.publicKey,
+      u64be(tx.nonce), u32be(tx.schemeId), u32be(tx.version)
+    ]));
+  }
+
   /* intent: {fromAddress, publicKey, scheme, toAddress, amount (BigInt),
-   *          feeCap (BigInt), expectedNonce (BigInt or null)}
+   *          feeCap (BigInt), expectedNonce (BigInt or null),
+   *          expectedChainId (hex, optional: local/build-time config only;
+   *          defaults to the pinned MAINNET_CHAIN_ID)}
    * prepared: {tx (base64), hash (hex), chain_id (hex), nonce, fee, from}
    * Returns the decoded, verified facts for the confirm screen. Throws on
-   * any mismatch; the caller must not sign when this throws. */
+   * any mismatch; the caller must not sign when this throws. Only envelope
+   * version 2 is signed; version 1 is a refused downgrade. */
   function verifyPreparedTransfer(prepared, intent) {
     function fail(message) { throw new Error(message); }
     if (!prepared || !prepared.tx || !prepared.hash || !prepared.chain_id) {
       fail("The relay returned an incomplete transaction. Nothing was signed.");
     }
-    var chainId = hexToBytes(prepared.chain_id);
-    if (chainId.length < 32 || chainId.length > 256) fail("The relay returned an invalid chain id. Nothing was signed.");
-    var tx = decodeTransferTx(b64ToBytes(prepared.tx));
+    var expectedChainId = normalizeChainId(
+      (intent && intent.expectedChainId) || MAINNET_CHAIN_ID);
+    if (!expectedChainId) {
+      fail("This wallet is configured for an invalid chain. Nothing was signed.");
+    }
+    var claimedChainId = normalizeChainId(prepared.chain_id);
+    if (!claimedChainId || claimedChainId.length < 64 || claimedChainId.length > 512) {
+      fail("The relay returned an invalid chain id. Nothing was signed.");
+    }
+    if (claimedChainId !== expectedChainId) {
+      fail("The prepared transaction is for a different chain than this " +
+        "wallet is configured for. Nothing was signed.");
+    }
+    var chainId = hexToBytes(claimedChainId);
+    var tx;
+    try {
+      tx = decodeTransferTx(b64ToBytes(prepared.tx));
+    } catch (e) {
+      var why = String((e && e.message) || "");
+      if (/duplicate fields/.test(why)) {
+        fail("The prepared transaction has duplicate fields. Nothing was signed.");
+      }
+      if (/unexpected transfer fields/.test(why)) {
+        fail("The prepared transaction has unexpected fields. Nothing was signed.");
+      }
+      if (/not a transfer/.test(why)) {
+        fail("The prepared transaction is not a transfer. Nothing was signed.");
+      }
+      fail("The prepared transaction is malformed. Nothing was signed.");
+    }
     if (tx.unknownFields.length) {
       fail("The prepared transaction has unexpected fields. Nothing was signed.");
     }
@@ -583,7 +734,11 @@
     if (tx.signature && tx.signature.length) {
       fail("The prepared transaction is already signed. Nothing was signed.");
     }
-    if (tx.version !== 1 && tx.version !== 2) {
+    if (tx.version === 1) {
+      fail("The prepared transaction uses the old version 1 envelope, which " +
+        "this wallet refuses to sign. Nothing was signed.");
+    }
+    if (tx.version !== 2) {
       fail("The prepared transaction has an unknown version. Nothing was signed.");
     }
     if (tx.schemeId !== SCHEME_ID[intent.scheme]) {
@@ -612,7 +767,9 @@
       fail("The prepared transaction is not from this wallet. Nothing was signed.");
     }
     var recomputed = signableHash(tx, chainId);
-    if (!equalBytes(recomputed, hexToBytes(prepared.hash))) {
+    var claimedHash;
+    try { claimedHash = hexToBytes(prepared.hash); } catch (e) { claimedHash = null; }
+    if (!claimedHash || !equalBytes(recomputed, claimedHash)) {
       fail("The prepared transaction hash does not match its contents. Nothing was signed.");
     }
     return {
@@ -622,7 +779,10 @@
       nonce: tx.nonce,
       amount: tx.transfer.amounts[0],
       toAddress: tx.transfer.addrsTo[0],
-      fromAddress: addressFromPk(tx.publicKey)
+      fromAddress: addressFromPk(tx.publicKey),
+      version: tx.version,
+      chainId: claimedChainId,
+      chainFingerprint: chainFingerprint(claimedChainId)
     };
   }
 
@@ -630,6 +790,13 @@
     SCHEME_ID: SCHEME_ID,
     PK_LEN: PK_LEN,
     SK_LEN: SK_LEN,
+    MAINNET_CHAIN_ID: MAINNET_CHAIN_ID,
+    BLANK_FEE_CAP_MAX: BLANK_FEE_CAP_MAX,
+    blankFeeCap: blankFeeCap,
+    normalizeChainId: normalizeChainId,
+    chainFingerprint: chainFingerprint,
+    isValidTxHash: isValidTxHash,
+    expectedTxHash: expectedTxHash,
     hexToBytes: hexToBytes,
     bytesToHex: bytesToHex,
     concat: concat,
@@ -655,6 +822,7 @@
     encryptSecret: encryptSecret,
     decryptSecret: decryptSecret,
     isLegacyPayload: isLegacyPayload,
+    isUnsupportedPayload: isUnsupportedPayload,
     decodeTransferTx: decodeTransferTx,
     signableHash: signableHash,
     verifyPreparedTransfer: verifyPreparedTransfer

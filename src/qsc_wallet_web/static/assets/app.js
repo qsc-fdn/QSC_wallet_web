@@ -33,8 +33,29 @@
     pending: null,
     idleTimer: null,
     screen: "",
-    overview: null
+    overview: null,
+    chainMismatch: false,
+    submitToken: 0
   };
+
+  /* The chain this build signs for. Default is the pinned mainnet chain_id
+   * in qsc_core.js. A devnet build may override it ONLY via the local,
+   * build-time constant window.QSC_WALLET_CHAIN_ID set in
+   * assets/chain_config.js (external file; CSP blocks inline scripts) —
+   * never from anything the relay says. */
+  function pinnedChainId() {
+    var local = window.QSC_WALLET_CHAIN_ID;
+    if (local && window.QSCCore) {
+      var normalized = window.QSCCore.normalizeChainId(local);
+      if (normalized) return normalized;
+    }
+    return window.QSCCore ? window.QSCCore.MAINNET_CHAIN_ID : "";
+  }
+
+  function networkLabel() {
+    return pinnedChainId() === (window.QSCCore && window.QSCCore.MAINNET_CHAIN_ID)
+      ? t("QSC mainnet") : t("Custom chain (local config)");
+  }
   /* Backup check after create: the words and the three asked positions. */
   var VERIFY = { words: [], positions: [] };
   /* Restore screen: 24 word boxes, the active box, and the checksum result. */
@@ -81,8 +102,14 @@
     if (/aes-gcm|invalid tag|passphrase required|empty payload|truncated payload|invalid base64|wrong passphrase|damaged key/i.test(raw)) {
       return t("Wrong passphrase or damaged key.");
     }
+    if (/did not answer in time|aborted|aborterror/i.test(raw)) {
+      return t("The relay did not answer in time. Try again.");
+    }
     if (/failed to fetch|fetch failed|networkerror|network request failed|load failed|offline/i.test(raw)) {
       return t("Cannot reach the relay. Check your connection and try again.");
+    }
+    if (/^invalid hex$|^malformed transaction$/i.test(raw)) {
+      return t("The relay returned data this wallet cannot read.");
     }
     if (/^request failed \(\d+\)$/i.test(raw)) {
       return t("The relay has a problem. Try again later.");
@@ -185,11 +212,13 @@
     try { return new Date(ts * 1000).toLocaleString(locale()); } catch (e) { return String(ts); }
   }
 
+  /* ok: true = green success, "warn" = amber (unconfirmed/unknown), else error. */
   function banner(el, text, ok) {
     if (!el) return;
     el.textContent = text || "";
     el.hidden = !text;
-    el.classList.toggle("ok", !!ok);
+    el.classList.toggle("ok", ok === true);
+    el.classList.toggle("warn", ok === "warn");
   }
 
   function toast(text) {
@@ -212,7 +241,10 @@
     }
   }
 
-  async function api(path, body, method) {
+  /* Every relay call has a hard timeout: a hanging relay must not brick the
+   * UI, and a hanging submit must surface as an unknown outcome (the signed
+   * tx may already have been relayed), never as success or plain failure. */
+  async function api(path, body, method, timeoutMs) {
     var options = { headers: { "X-QSC-Wallet": "1" }, cache: "no-store" };
     if (method === "GET" || !body) {
       options.method = "GET";
@@ -221,13 +253,72 @@
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    var response = await fetch(BASE + String(path).replace(/^\/+/, ""), options);
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = null;
+    if (controller) {
+      options.signal = controller.signal;
+      timer = setTimeout(function () { controller.abort(); }, timeoutMs || 15000);
+    }
+    var response;
+    try {
+      response = await fetch(BASE + String(path).replace(/^\/+/, ""), options);
+    } catch (error) {
+      if (controller && controller.signal.aborted) {
+        var timedOut = new Error("The relay did not answer in time. Try again.");
+        timedOut.timedOut = true;
+        throw timedOut;
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     var data = null;
     try { data = await response.json(); } catch (e) { data = null; }
     if (!response.ok) {
       throw new Error((data && data.error) || ("request failed (" + response.status + ")"));
     }
     return data || {};
+  }
+
+  /* Relay amounts must be exact integers (decimal strings). A float, a
+   * missing field, or an error body is an error state — never masked as 0. */
+  function parseShor(value) {
+    if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+      return BigInt(value.trim());
+    }
+    if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+    throw new Error(t("The relay returned invalid account data."));
+  }
+
+  function validateOverview(data) {
+    if (!data || typeof data !== "object" || data.error ||
+        !data.account || typeof data.account !== "object") {
+      throw new Error(t("The relay returned invalid account data."));
+    }
+    var account = {
+      balance: parseShor(data.account.balance),
+      staked: parseShor(data.account.staked == null ? "0" : data.account.staked),
+      nonce: parseShor(data.account.nonce)
+    };
+    if (account.balance < 0n || account.nonce < 0n) {
+      throw new Error(t("The relay returned invalid account data."));
+    }
+    var history = data.history == null ? [] : data.history;
+    if (!Array.isArray(history)) {
+      throw new Error(t("The relay returned invalid account data."));
+    }
+    history.forEach(function (row) {
+      if (!row || typeof row !== "object") {
+        throw new Error(t("The relay returned invalid account data."));
+      }
+      parseShor(row.amount); /* validate before anything is rendered */
+    });
+    return {
+      account: account,
+      history: history,
+      node: (data.node && typeof data.node === "object") ? data.node : {},
+      warning: typeof data.warning === "string" ? data.warning : ""
+    };
   }
 
   /* ---------------- vault (QSCW2, same format as the node) ---------------- */
@@ -249,7 +340,8 @@
     try {
       return await core().decryptSecret(payload, passphrase, { allowLegacy: !!allowLegacy });
     } catch (error) {
-      if (/legacy wallet file/i.test(String(error && error.message))) throw error;
+      if (/legacy wallet file|QSCW3|at least 12 characters/i
+          .test(String(error && error.message))) throw error;
       throw new Error(t("Wrong passphrase or damaged key."));
     }
   }
@@ -393,6 +485,7 @@
   function lock() {
     state.session = null;
     state.pending = null;
+    state.submitToken += 1;
     clearTimeout(state.idleTimer);
     if (state.vault) goto("unlock");
   }
@@ -894,6 +987,11 @@
       if (!looksHex) {
         if (!passphrase) throw new Error(t("This file is encrypted. Enter its passphrase."));
         var allowLegacy = false;
+        if (core().isUnsupportedPayload && core().isUnsupportedPayload(secret)) {
+          throw new Error(t("This is a QSCW3 wallet file, which this wallet does not " +
+            "support yet. Open it in the app that created it and export the secret " +
+            "key or recovery phrase instead."));
+        }
         if (core().isLegacyPayload(secret)) {
           allowLegacy = window.confirm(t(
             "This is a legacy wallet file with weak, unauthenticated encryption. " +
@@ -986,22 +1084,34 @@
     $("home-address").textContent = address;
     $("net-text").textContent = t("checking");
     try {
-      var data = await api("/api/overview", { address: address });
+      /* Balance/history are relay-reported, not independently verified;
+       * the screen labels them as such. Invalid/missing data is an error
+       * state, never a masked zero balance. */
+      var data = validateOverview(await api("/api/overview", { address: address }));
       state.overview = data;
-      var account = data.account || {};
-      $("home-balance").textContent = formatQsc(BigInt(account.balance || 0)) + " QSC";
+      var account = data.account;
+      $("home-balance").textContent = formatQsc(account.balance) + " QSC";
       $("home-fiat").textContent = SCHEME_LABEL[state.session.scheme] || state.session.scheme;
-      $("home-staked").textContent = formatQsc(BigInt(account.staked || 0));
-      $("home-nonce").textContent = String(account.nonce || 0);
-      var node = data.node || {};
+      $("home-staked").textContent = formatQsc(account.staked);
+      $("home-nonce").textContent = account.nonce.toString();
+      var node = data.node;
       $("home-height").textContent = String(node.height || "—");
       $("home-final").textContent = String(node.finalized_height || "—");
       $("net-text").textContent = node.synced ? t("synced") : t("node");
       $("net-dot").classList.toggle("bad", !node.synced);
-      $("send-balance").textContent = formatQsc(BigInt(account.balance || 0)) + " QSC";
-      banner($("home-warning"), data.warning || "");
-      renderRows($("home-history"), (data.history || []).slice(0, 5));
+      $("send-balance").textContent = formatQsc(account.balance) + " QSC";
+      banner($("home-warning"), state.chainMismatch
+        ? t("Warning: the relay reports a different chain than this wallet is configured for. Sending is disabled.")
+        : (data.warning || ""), state.chainMismatch ? "warn" : false);
+      renderRows($("home-history"), data.history.slice(0, 5));
     } catch (error) {
+      $("home-balance").textContent = "—";
+      $("home-staked").textContent = "—";
+      $("home-nonce").textContent = "—";
+      $("home-height").textContent = "—";
+      $("home-final").textContent = "—";
+      $("send-balance").textContent = "—";
+      renderRows($("home-history"), []);
       $("net-text").textContent = t("offline");
       $("net-dot").classList.add("bad");
       banner($("home-warning"), tf("Cannot reach the node: {msg}", { msg: userError(error) }));
@@ -1035,7 +1145,8 @@
       left.appendChild(sub);
       var amount = document.createElement("span");
       amount.className = "amount " + (row.direction === "in" ? "in" : "out");
-      amount.textContent = (BigInt(row.amount || 0) > 0n ? "+" : "") + formatQsc(BigInt(row.amount || 0)) + " QSC";
+      var rowAmount = parseShor(row.amount);
+      amount.textContent = (rowAmount > 0n ? "+" : "") + formatQsc(rowAmount) + " QSC";
       line.appendChild(left);
       line.appendChild(amount);
       box.appendChild(line);
@@ -1047,9 +1158,10 @@
     var box = $("history-list");
     box.textContent = t("Loading…");
     try {
-      var data = await api("/api/overview", { address: state.session.address });
+      var data = validateOverview(
+        await api("/api/overview", { address: state.session.address }));
       state.overview = data;
-      renderRows(box, data.history || []);
+      renderRows(box, data.history);
     } catch (error) {
       box.textContent = tf("Cannot load history: {msg}", { msg: userError(error) });
     }
@@ -1058,7 +1170,11 @@
   /* ---------------- send ---------------- */
 
   function prepareSendScreen() {
-    banner($("send-error"), "");
+    state.submitToken += 1; /* stop any confirmation poll updating this screen */
+    state.pending = null;
+    banner($("send-error"), state.chainMismatch
+      ? t("Warning: the relay reports a different chain than this wallet is configured for. Sending is disabled.")
+      : "", state.chainMismatch ? "warn" : false);
     banner($("send-result"), "");
     $("send-confirm").hidden = true;
     $("send-form").hidden = false;
@@ -1080,11 +1196,15 @@
       var userFee = feeText ? parseQsc(feeText) : null;
       if (amount <= 0n) throw new Error(t("Enter an amount above 0."));
 
+      if (state.chainMismatch) {
+        throw new Error(t("Warning: the relay reports a different chain than this wallet is configured for. Sending is disabled."));
+      }
       /* Fresh account state binds the expected nonce and balance. */
-      var overview = await api("/api/overview", { address: state.session.address });
-      var account = overview.account || {};
-      var expectedNonce = BigInt(account.nonce || 0) + 1n;
-      var balance = BigInt(account.balance || 0);
+      var overview = validateOverview(
+        await api("/api/overview", { address: state.session.address }));
+      var account = overview.account;
+      var expectedNonce = account.nonce + 1n;
+      var balance = account.balance;
 
       var prepared = await api("/api/transfer/prepare", {
         pk: state.session.pk,
@@ -1093,18 +1213,12 @@
         amount: amount.toString(),
         fee: (userFee || 0n).toString()
       });
-      /* Fee cap: exactly the user's fee when set; otherwise the relay may
-       * charge the network minimum, bounded so it cannot inflate the fee. */
-      var feeCap;
-      if (userFee !== null) {
-        feeCap = userFee;
-      } else {
-        var minimum = BigInt(prepared.base_fee || 0) *
-          (BigInt(prepared.size || 0) + 4n);
-        feeCap = minimum * 4n;
-        if (feeCap < 1000000n) feeCap = 1000000n;
-        if (feeCap > SHOR) feeCap = SHOR;
-      }
+      /* Fee cap: exactly the user's fee when set. When blank, a fixed
+       * local cap (core.blankFeeCap: at most 0.01 QSC) — never derived
+       * from relay-supplied base_fee/size, which a lying relay could
+       * inflate to raise its own cap. The actual fee is shown on confirm;
+       * enter a fee explicitly to allow more than the blank-fee cap. */
+      var feeCap = userFee !== null ? userFee : core().blankFeeCap(amount);
       var intent = {
         fromAddress: core().parseAddress(state.session.address),
         publicKey: core().hexToBytes(state.session.pk),
@@ -1112,7 +1226,8 @@
         toAddress: toAddress,
         amount: amount,
         feeCap: feeCap,
-        expectedNonce: expectedNonce
+        expectedNonce: expectedNonce,
+        expectedChainId: pinnedChainId()
       };
       /* Decode and verify every field + recompute the signable hash.
        * Throws (and nothing is signed) on any substitution. */
@@ -1128,6 +1243,9 @@
       $("confirm-fee").textContent = formatQsc(verified.fee, 9) + " QSC";
       $("confirm-total").textContent = formatQsc(total, 9) + " QSC";
       $("confirm-nonce").textContent = verified.nonce.toString();
+      $("confirm-network").textContent = networkLabel();
+      $("confirm-chain").textContent = verified.chainFingerprint;
+      $("confirm-version").textContent = "v" + verified.version;
       $("send-form").hidden = true;
       $("send-confirm").hidden = false;
     } catch (error) {
@@ -1137,11 +1255,40 @@
     }
   }
 
+  /* Poll relay-reported history for our locally computed txhash. Only an
+   * observed inclusion earns the green "Confirmed" state; a relay claim of
+   * {submitted:true} alone is "submitted, unconfirmed", and no inclusion
+   * within the bound is "unknown — check history before sending again".
+   * A fake txhash therefore never shows as a successful send. */
+  async function pollForInclusion(address, expectedHash, token) {
+    var deadline = Date.now() + 75000;
+    while (Date.now() < deadline) {
+      if (token !== state.submitToken) return "stale";
+      try {
+        var data = validateOverview(await api(
+          "/api/overview", { address: address }, "POST", 10000));
+        var seen = data.history.some(function (row) {
+          return String(row.hash || "").replace(/^0x/i, "").toLowerCase() ===
+            expectedHash;
+        });
+        if (seen) return "confirmed";
+      } catch (e) { /* keep polling until the deadline */ }
+      await new Promise(function (resolve) { setTimeout(resolve, 3000); });
+    }
+    return token === state.submitToken ? "timeout" : "stale";
+  }
+
   async function signAndSend() {
     var button = $("send-sign");
     banner($("send-result"), "");
-    if (!state.session || !state.pending) return;
+    if (!state.session || !state.pending || state.pending.submitted) return;
+    if (state.chainMismatch) {
+      return banner($("send-result"),
+        t("Warning: the relay reports a different chain than this wallet is configured for. Sending is disabled."),
+        "warn");
+    }
     busy(button, true, t("Signing…"));
+    var submitAttempted = false;
     try {
       var prepared = state.pending.prepared;
       /* Re-verify immediately before signing; sign only the locally
@@ -1162,20 +1309,60 @@
         if (!window.QSCPQ) throw new Error(t("The signer did not load. Reload the page."));
         signature = window.QSCPQ.sign(scheme, hashHex, state.session.sk);
       }
+      /* Expected txhash, computed locally from the signed tx. The relay's
+       * claimed txhash must match it exactly to be believed at all. */
+      var expectedHash = core().bytesToHex(
+        core().expectedTxHash(verified.tx, hexToBytes(signature)));
+      var address = state.session.address;
+      state.pending.submitted = true; /* never sign/submit this nonce twice */
+      submitAttempted = true;
       var result = await api("/api/transfer/submit", {
         tx: prepared.tx,
         signature: signature
-      });
-      if (result.submitted) {
-        banner($("send-result"), tf("Sent. Transaction {hash}", { hash: result.txhash }), true);
+      }, "POST", 30000);
+      if (!result || result.error || !result.submitted) {
+        var why = (result && (result.description || result.code || result.error)) ||
+          t("unknown reason");
+        banner($("send-result"),
+          tf("The node rejected it: {msg}", { msg: why }));
+        return;
+      }
+      var claimed = String(result.txhash || "").replace(/^0x/i, "").toLowerCase();
+      var claimMatches = core().isValidTxHash(claimed) && claimed === expectedHash;
+      banner($("send-result"), claimMatches
+        ? tf("Submitted — waiting for confirmation. Transaction {hash}",
+            { hash: expectedHash })
+        : tf("Submitted but unconfirmed: the relay returned an unexpected " +
+             "transaction hash. Waiting to see whether transaction {hash} " +
+             "appears in history.", { hash: expectedHash }), "warn");
+      busy(button, true, t("Waiting for confirmation…"));
+      var token = state.submitToken;
+      var outcome = await pollForInclusion(address, expectedHash, token);
+      if (outcome === "stale") return;
+      if (outcome === "confirmed") {
+        banner($("send-result"),
+          tf("Confirmed. Transaction {hash}", { hash: expectedHash }), true);
         $("send-form").reset();
         state.pending = null;
-        setTimeout(function () { goto("home"); }, 1600);
+        setTimeout(function () {
+          if (token === state.submitToken) goto("home");
+        }, 1600);
       } else {
-        banner($("send-result"), tf("The node rejected it: {msg}", { msg: result.description || result.code }));
+        banner($("send-result"),
+          tf("Submitted but not yet confirmed. Transaction {hash} has not " +
+             "appeared in history yet — check history before sending again.",
+            { hash: expectedHash }), "warn");
       }
     } catch (error) {
-      banner($("send-result"), userError(error));
+      if (submitAttempted) {
+        /* The signature already left this device: a timeout/network error
+         * here means the outcome is unknown, not that it failed. */
+        banner($("send-result"),
+          t("The outcome is unknown: the relay did not confirm submission. " +
+            "Check history before sending again — do not resend yet."), "warn");
+      } else {
+        banner($("send-result"), userError(error));
+      }
     } finally {
       busy(button, false);
     }
@@ -1298,7 +1485,7 @@
       state.meta.lockMinutes = Number(this.value);
       localStorage.setItem(META_KEY, JSON.stringify(state.meta));
       resetIdle();
-      toast("Auto-lock updated.");
+      toast(t("Auto-lock updated."));
     });
     Array.prototype.forEach.call(document.querySelectorAll(".tab"), function (tab) {
       tab.addEventListener("click", function () { goto(tab.dataset.tab); });
@@ -1306,6 +1493,19 @@
 
     try {
       state.cfg = await api("/api/config", null, "GET");
+      /* If the relay claims a chain, it must be the pinned/local chain.
+       * A mismatch disables sending and warns; the claim itself is never
+       * adopted as the expected chain (that comes from local config). */
+      var claimedChain = state.cfg &&
+        (state.cfg.chain_id || state.cfg.chainId || state.cfg.network_chain_id);
+      if (claimedChain && window.QSCCore &&
+          window.QSCCore.normalizeChainId(claimedChain) !== pinnedChainId()) {
+        state.chainMismatch = true;
+        var warning = t("Warning: the relay reports a different chain than this wallet is configured for. Sending is disabled.");
+        banner($("create-error"), warning, "warn");
+        banner($("send-error"), warning, "warn");
+        banner($("home-warning"), warning, "warn");
+      }
       var allowed = state.cfg.schemes || [];
       ["create-scheme", "recover-scheme"].forEach(function (id) {
         var select = $(id);
