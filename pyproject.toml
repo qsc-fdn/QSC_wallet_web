@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qsc-wallet-web"
+version = "0.1.0"
+description = "Mobile-first QSC wallet for the browser"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "flask>=2.3",
+  "waitress>=2.1",
+  "grpcio>=1.60",
+]
+# The app builds wallet files and transfers with the node package, so `qsc`
+# must be importable. Install it from a checkout:
+#   pip install -e ../QSC_node
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+qsc-wallet-web = "qsc_wallet_web.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+qsc_wallet_web = ["static/*", "static/assets/*", "static/icons/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

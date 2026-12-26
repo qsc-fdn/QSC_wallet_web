@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1c">
+<meta name="description" content="QSC Wallet: a quantum-safe wallet that keeps your keys in this browser.">
+<title>QSC Wallet</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="assets/icons/favicon.svg">
+<link rel="alternate icon" href="assets/icons/icon-192.png">
+<link rel="apple-touch-icon" href="assets/icons/icon-192.png">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<div class="app" id="app">
+
+  <header class="topbar" id="topbar" hidden>
+    <div class="topbar-title">
+      <span class="eyebrow" id="screen-eyebrow">QSC Wallet</span>
+      <h1 id="screen-title">Wallet</h1>
+    </div>
+    <div class="topbar-tools">
+      <button class="link-btn lang-btn" type="button" id="lang-btn" title="Language" aria-label="Language">中文</button>
+      <span class="pill" id="net-pill"><span class="dot" id="net-dot"></span><span id="net-text">node</span></span>
+      <button class="icon-btn" type="button" id="lock-btn" title="Lock now" aria-label="Lock now">&#x1F512;</button>
+    </div>
+  </header>
+
+  <main class="content" id="content">
+
+    <!-- welcome -->
+    <section class="screen" id="screen-welcome" hidden>
+      <div class="lang-row">
+        <button class="link-btn lang-btn" type="button" id="lang-btn-welcome" title="Language" aria-label="Language">中文</button>
+      </div>
+      <div class="hero">
+        <img class="logo-img" src="assets/icons/logo.svg" alt="QSC shield logo" width="76" height="76">
+        <h2>QSC Wallet</h2>
+        <p class="muted">Quantum-safe keys. They stay in this browser.</p>
+      </div>
+      <div class="stack">
+        <button class="btn primary" type="button" id="go-create">Create a new wallet</button>
+        <button class="btn" type="button" id="go-recover">Restore from 24 words</button>
+        <button class="btn" type="button" id="go-import">Import a wallet</button>
+        <button class="btn" type="button" id="go-unlock" hidden>Open saved wallet</button>
+      </div>
+      <p class="note">Your passphrase never leaves this device. If you lose it, the wallet cannot be opened again.</p>
+    </section>
+
+    <!-- create -->
+    <section class="screen" id="screen-create" hidden>
+      <form class="card" id="create-form" novalidate>
+        <div class="section-head">
+          <h2>New wallet</h2>
+          <p>Choose a signature scheme and a passphrase.</p>
+        </div>
+        <div class="field">
+          <label for="create-scheme">Signature scheme</label>
+          <select id="create-scheme">
+            <option value="ml_dsa_44">ML-DSA-44 (fast, recommended)</option>
+            <option value="ml_dsa_65">ML-DSA-65 (stronger)</option>
+            <option value="ml_dsa_87">ML-DSA-87 (strongest, slow on phones)</option>
+            <option value="slh_dsa_sha2_256s">SLH-DSA-SHA2-256s (slow signing)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="create-pass">Passphrase</label>
+          <input id="create-pass" type="password" autocomplete="new-password" minlength="8" required>
+          <span class="hint">At least 8 characters. Use words you can remember.</span>
+        </div>
+        <div class="field">
+          <label for="create-pass2">Repeat passphrase</label>
+          <input id="create-pass2" type="password" autocomplete="new-password" minlength="8" required>
+        </div>
+        <button class="btn primary" type="submit" id="create-submit">Create wallet</button>
+        <button class="btn ghost" type="button" data-back>Back</button>
+        <div class="banner" id="create-error" hidden></div>
+      </form>
+    </section>
+
+    <!-- backup after create -->
+    <section class="screen" id="screen-backup" hidden>
+      <div class="card" id="backup-words">
+        <div class="section-head">
+          <h2>Your 24-word recovery phrase</h2>
+          <p>Write these words on paper and keep them offline. Anyone with these words can take your coins. If you used a BIP39 passphrase, keep it too.</p>
+        </div>
+        <div class="phrase-grid" id="backup-phrase"></div>
+        <div class="kv">
+          <span>Address</span>
+          <code class="addr" id="backup-address"></code>
+        </div>
+        <div class="kv"><span>Scheme</span><code id="backup-scheme"></code></div>
+        <button class="btn" type="button" id="backup-download">Download wallet file</button>
+        <button class="btn primary" type="button" id="backup-done">I wrote the words down</button>
+      </div>
+      <div class="card" id="backup-check" hidden>
+        <div class="section-head">
+          <h2>Check your recovery phrase</h2>
+          <p>Enter the words at these positions from your recovery phrase.</p>
+        </div>
+        <div class="field">
+          <label for="verify-0" id="verify-label-0"></label>
+          <input id="verify-0" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="verify-1" id="verify-label-1"></label>
+          <input id="verify-1" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="verify-2" id="verify-label-2"></label>
+          <input id="verify-2" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <button class="btn primary" type="button" id="verify-submit">Check</button>
+        <button class="btn ghost" type="button" id="verify-back">Show words again</button>
+        <div class="banner" id="verify-error" hidden></div>
+      </div>
+    </section>
+
+    <!-- import -->
+    <section class="screen" id="screen-import" hidden>
+      <div class="card">
+        <div class="section-head">
+          <h2>Import a wallet</h2>
+          <p>Pick a wallet file or paste a secret key. It is read in this browser only.</p>
+        </div>
+        <label class="file-drop" for="import-file">
+          <input id="import-file" type="file" accept=".json,application/json">
+          <span id="import-file-name">Choose a wallet.json file</span>
+        </label>
+        <div class="field">
+          <label for="import-pass">Passphrase of the file (if it is encrypted)</label>
+          <input id="import-pass" type="password" autocomplete="off">
+        </div>
+        <div class="or"><span>or</span></div>
+        <div class="field">
+          <label for="import-key">Secret key (hex)</label>
+          <textarea id="import-key" rows="3" spellcheck="false" autocomplete="off" placeholder="Paste the hex secret key"></textarea>
+        </div>
+        <div class="field">
+          <label for="import-pass-new">New passphrase for this device</label>
+          <input id="import-pass-new" type="password" autocomplete="new-password" minlength="8">
+        </div>
+        <button class="btn primary" type="button" id="import-submit">Import</button>
+        <button class="btn ghost" type="button" data-back>Back</button>
+        <div class="banner" id="import-error" hidden></div>
+      </div>
+    </section>
+
+    <!-- recover from a BIP39 phrase -->
+    <section class="screen" id="screen-recover" hidden>
+      <div class="card">
+        <div class="section-head">
+          <h2>Restore from 24 words</h2>
+          <p>Enter your 24 BIP39 words. Use the same scheme, key index, and BIP39 passphrase that the wallet was created with.</p>
+        </div>
+        <div class="field">
+          <label>24-word recovery phrase</label>
+          <span class="hint">Type each word or pick one of the three suggestions.</span>
+          <div class="word-inputs" id="recover-grid"></div>
+          <div class="suggest" id="recover-suggest" hidden></div>
+          <span class="hint" id="recover-count">0 of 24 words</span>
+        </div>
+        <div class="field">
+          <label for="recover-scheme">Signature scheme</label>
+          <select id="recover-scheme">
+            <option value="ml_dsa_44">ML-DSA-44 (fast, recommended)</option>
+            <option value="ml_dsa_65">ML-DSA-65 (stronger)</option>
+            <option value="ml_dsa_87">ML-DSA-87 (strongest, slow on phones)</option>
+            <option value="slh_dsa_sha2_256s">SLH-DSA-SHA2-256s (slow signing)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="recover-index">Key index</label>
+          <input id="recover-index" inputmode="numeric" value="0" autocomplete="off">
+          <span class="hint">Use 0 for the first wallet of a phrase.</span>
+        </div>
+        <div class="field">
+          <label for="recover-passphrase">BIP39 passphrase (optional)</label>
+          <input id="recover-passphrase" type="password" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="recover-pass-new">New passphrase for this device</label>
+          <input id="recover-pass-new" type="password" autocomplete="new-password" minlength="8">
+        </div>
+        <button class="btn primary" type="button" id="recover-submit">Restore</button>
+        <button class="btn ghost" type="button" data-back>Back</button>
+        <div class="banner" id="recover-error" hidden></div>
+      </div>
+    </section>
+
+    <!-- unlock -->
+    <section class="screen" id="screen-unlock" hidden>
+      <form class="card" id="unlock-form" novalidate>
+        <div class="section-head">
+          <h2>Unlock</h2>
+          <p class="mono small" id="unlock-address"></p>
+        </div>
+        <div class="field">
+          <label for="unlock-pass">Passphrase</label>
+          <input id="unlock-pass" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="btn primary" type="submit" id="unlock-submit">Unlock</button>
+        <div class="banner" id="unlock-error" hidden></div>
+      </form>
+      <div class="link-row">
+        <button class="link-btn" type="button" id="unlock-reset">I lost the passphrase</button>
+        <button class="link-btn" type="button" id="unlock-switch">Use another wallet</button>
+      </div>
+    </section>
+
+    <!-- home -->
+    <section class="screen" id="screen-home" hidden>
+      <div class="card balance-card">
+        <span class="eyebrow">Balance</span>
+        <div class="balance" id="home-balance">—</div>
+        <div class="balance-sub" id="home-fiat"></div>
+        <div class="addr-row">
+          <code class="addr" id="home-address"></code>
+          <button class="link-btn" type="button" id="copy-address">Copy</button>
+        </div>
+        <div class="actions">
+          <button class="btn primary" type="button" id="home-send">Send</button>
+          <button class="btn" type="button" id="home-receive">Receive</button>
+        </div>
+      </div>
+      <div class="grid">
+        <div class="metric"><span class="label">Staked</span><span class="value" id="home-staked">—</span></div>
+        <div class="metric"><span class="label">Nonce</span><span class="value" id="home-nonce">—</span></div>
+        <div class="metric"><span class="label">Node height</span><span class="value" id="home-height">—</span></div>
+        <div class="metric"><span class="label">Finalized</span><span class="value" id="home-final">—</span></div>
+      </div>
+      <div class="section-head row-head">
+        <h2>Recent activity</h2>
+        <button class="link-btn" type="button" id="home-refresh">Refresh</button>
+      </div>
+      <div class="list" id="home-history"></div>
+      <div class="banner" id="home-warning" hidden></div>
+    </section>
+
+    <!-- send -->
+    <section class="screen" id="screen-send" hidden>
+      <form class="card" id="send-form" novalidate>
+        <div class="section-head">
+          <h2>Send QSC</h2>
+          <p>Signing happens on this device.</p>
+        </div>
+        <div class="field">
+          <label for="send-to">Recipient address</label>
+          <input id="send-to" placeholder="Q..." autocomplete="off" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="send-amount">Amount (QSC)</label>
+          <input id="send-amount" inputmode="decimal" placeholder="0.0000" autocomplete="off">
+          <span class="hint">Balance: <span id="send-balance">—</span></span>
+        </div>
+        <div class="field">
+          <label for="send-fee">Fee (QSC)</label>
+          <input id="send-fee" inputmode="decimal" placeholder="Leave empty for the node fee" autocomplete="off">
+        </div>
+        <button class="btn primary" type="submit" id="send-review">Review</button>
+        <button class="btn ghost" type="button" data-back>Cancel</button>
+        <div class="banner" id="send-error" hidden></div>
+      </form>
+      <div class="card" id="send-confirm" hidden>
+        <div class="section-head"><h2>Confirm</h2><p>Check every line before you sign.</p></div>
+        <div class="kv"><span>From</span><code class="addr" id="confirm-from"></code></div>
+        <div class="kv"><span>To</span><code class="addr" id="confirm-to"></code></div>
+        <div class="kv"><span>Amount</span><code id="confirm-amount"></code></div>
+        <div class="kv"><span>Fee</span><code id="confirm-fee"></code></div>
+        <div class="kv"><span>Total</span><code id="confirm-total"></code></div>
+        <div class="kv"><span>Nonce</span><code id="confirm-nonce"></code></div>
+        <button class="btn primary" type="button" id="send-sign">Sign and send</button>
+        <button class="btn ghost" type="button" id="send-cancel">Cancel</button>
+        <div class="banner" id="send-result" hidden></div>
+      </div>
+    </section>
+
+    <!-- receive -->
+    <section class="screen" id="screen-receive" hidden>
+      <div class="card center">
+        <div class="section-head"><h2>Receive QSC</h2><p>Show this code to the sender.</p></div>
+        <div class="qr" id="qr-box"></div>
+        <code class="addr center-text" id="receive-address"></code>
+        <button class="btn" type="button" id="receive-copy">Copy address</button>
+        <button class="btn ghost" type="button" data-back>Back</button>
+      </div>
+    </section>
+
+    <!-- history -->
+    <section class="screen" id="screen-history" hidden>
+      <div class="section-head row-head">
+        <h2>Activity</h2>
+        <button class="link-btn" type="button" id="history-refresh">Refresh</button>
+      </div>
+      <div class="list" id="history-list"></div>
+    </section>
+
+    <!-- settings -->
+    <section class="screen" id="screen-settings" hidden>
+      <div class="card">
+        <div class="section-head"><h2>Wallet</h2></div>
+        <div class="kv"><span>Address</span><code class="addr" id="settings-address"></code></div>
+        <div class="kv"><span>Scheme</span><code id="settings-scheme"></code></div>
+        <div class="kv"><span>Created</span><code id="settings-created"></code></div>
+        <div class="field">
+          <label for="settings-lock">Auto-lock</label>
+          <select id="settings-lock">
+            <option value="1">After 1 minute</option>
+            <option value="5">After 5 minutes</option>
+            <option value="15">After 15 minutes</option>
+            <option value="0">Never</option>
+          </select>
+        </div>
+        <button class="btn" type="button" id="settings-backup">Download wallet file</button>
+        <button class="btn" type="button" id="settings-reveal">Show secret key</button>
+        <button class="btn" type="button" id="settings-lock-now">Lock now</button>
+        <button class="btn" type="button" id="settings-signout">Sign out</button>
+        <div class="banner" id="settings-secret" hidden></div>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2>Danger</h2><p>Remove the wallet from this browser.</p></div>
+        <button class="btn danger" type="button" id="settings-delete">Delete wallet from this device</button>
+      </div>
+      <div class="card">
+        <div class="section-head"><h2>About</h2></div>
+        <div class="kv"><span>Version</span><code id="about-version">—</code></div>
+        <div class="kv"><span>Node API</span><code id="about-endpoint">—</code></div>
+        <div class="kv"><span>Keys</span><code>stay in this browser</code></div>
+      </div>
+    </section>
+
+  </main>
+
+  <nav class="tabbar" id="tabbar" hidden>
+    <button type="button" data-tab="home" class="tab active">Home</button>
+    <button type="button" data-tab="send" class="tab">Send</button>
+    <button type="button" data-tab="receive" class="tab">Receive</button>
+    <button type="button" data-tab="settings" class="tab">Settings</button>
+  </nav>
+
+  <div class="toast" id="toast" hidden></div>
+</div>
+
+<script src="assets/qsc_pq.js"></script>
+<script src="assets/sphincs.js"></script>
+<script src="assets/wallet_crypto.js"></script>
+<script src="assets/qrcode.js"></script>
+<script src="assets/bip39.js"></script>
+<script src="assets/i18n.js"></script>
+<script src="assets/app.js"></script>
+</body>
+</html>
