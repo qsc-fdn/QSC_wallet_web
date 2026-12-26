@@ -139,10 +139,11 @@ bash deploy/deploy_tencent.sh logs    # show relay logs
 ```
 
 The script reads host, user, and key path from `../QSC_deploy/deploy/host.env` and `QSC_TENCENT_*` environment variables. Do not commit those values.
-`host.env` is parsed as allowlisted `KEY=VALUE` data, never executed. SSH
-host keys must be pinned in `~/.ssh/known_hosts` (or
-`QSC_TENCENT_KNOWN_HOSTS`) before deploying; the script refuses unpinned
-hosts.
+`host.env` is a private, owner-written file and is sourced like the other
+QSC_deploy tools (it holds shell expressions such as key paths); values
+already set in the environment win. SSH host keys must be pinned in
+`~/.ssh/known_hosts` (or `QSC_TENCENT_KNOWN_HOSTS`) before deploying; the
+script refuses unpinned hosts.
 
 ## Wallet file format
 

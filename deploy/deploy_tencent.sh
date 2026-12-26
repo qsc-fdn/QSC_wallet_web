@@ -21,48 +21,25 @@ SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-# --- host.env: parse as data, never source/eval it -------------------------
-# Only allowlisted KEY=VALUE lines are accepted. Values are never expanded
-# or executed; shell metacharacters are rejected. Variables already set in
-# the environment take precedence over host.env.
-load_host_env() {
-  local file=$1 line key value
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=${line%$'\r'}
-    case $line in
-      ''|'#'*) continue ;;
-      'export '*) line=${line#export } ;;
-    esac
-    case $line in
-      *=*) ;;
-      *) die "invalid line in $file (expected KEY=VALUE): refusing to parse" ;;
-    esac
-    key=${line%%=*}
-    value=${line#*=}
-    case $key in
-      QSC_TENCENT_KEY|QSC_TENCENT_HOST|QSC_TENCENT_USER|QSC_TENCENT_KNOWN_HOSTS) ;;
-      *) die "refusing non-allowlisted key in $file: $key" ;;
-    esac
-    # Strip one pair of matching quotes; reject anything that would need
-    # shell expansion or could break out of a value.
-    case $value in
-      \"*\") value=${value#\"}; value=${value%\"} ;;
-      \'*\') value=${value#\'}; value=${value%\'} ;;
-      *[[:space:]\$\`\;\'\"\&\|\<\>\(\)\\]*)
-        die "unsafe unquoted value for $key in $file (quote it or remove shell metacharacters)" ;;
-    esac
-    case $value in
-      *[\$\`\\]*|*$'\n'*) die "unsafe value for $key in $file" ;;
-    esac
-    if [ -z "${!key:-}" ]; then
-      printf -v "$key" '%s' "$value"
-      export "$key"
-    fi
-  done < "$file"
-}
-
-if [ -f "$SELF_DIR/../QSC_deploy/deploy/host.env" ]; then
-  load_host_env "$SELF_DIR/../QSC_deploy/deploy/host.env"
+# --- host.env: shared QSC_deploy values, sourced like the other deploy tools ---
+# host.env is a private, owner-written file and holds shell expressions (for
+# example QSC_TENCENT_KEY="$QSC_DEPLOY_KEYS/tencent_cloud_ssh.pem").
+# Variables already set in the environment take precedence over host.env.
+HOST_ENV="$SELF_DIR/../QSC_deploy/deploy/host.env"
+if [ -f "$HOST_ENV" ]; then
+  _pre_key=${QSC_TENCENT_KEY:-}
+  _pre_host=${QSC_TENCENT_HOST:-}
+  _pre_user=${QSC_TENCENT_USER:-}
+  _pre_kh=${QSC_TENCENT_KNOWN_HOSTS:-}
+  set -a
+  # shellcheck disable=SC1090
+  . "$HOST_ENV"
+  set +a
+  if [ -n "$_pre_key" ]; then QSC_TENCENT_KEY=$_pre_key; fi
+  if [ -n "$_pre_host" ]; then QSC_TENCENT_HOST=$_pre_host; fi
+  if [ -n "$_pre_user" ]; then QSC_TENCENT_USER=$_pre_user; fi
+  if [ -n "$_pre_kh" ]; then QSC_TENCENT_KNOWN_HOSTS=$_pre_kh; fi
+  unset _pre_key _pre_host _pre_user _pre_kh
 fi
 
 KEY="${QSC_TENCENT_KEY:?missing QSC_TENCENT_KEY}"
