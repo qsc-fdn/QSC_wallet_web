@@ -147,11 +147,11 @@ hosts.
 ## Wallet file format
 
 - `QSCW2`: `base64("QSCW2" || salt(16) || nonce(12) || AES-256-GCM(hex seed) || tag(16))`.
-  The key is PBKDF2-HMAC-SHA256 of the passphrase. New writes use 600000
-  rounds; reads also accept the historical 200000 rounds. The format carries
-  no parameters, so a newly written file will not open in a reader that only
-  knows 200000 rounds until that reader is updated. The magic `QSCW2` is the
-  GCM additional data.
+  The key is PBKDF2-HMAC-SHA256 with 200000 rounds and the raw UTF-8
+  passphrase, the same parameters as the Android wallet and the node, so a
+  file made here opens in both. Reads also accept the 600000-round NFKC
+  payloads written by an earlier web build. The format carries no parameters.
+  The magic `QSCW2` is the GCM additional data.
 - Legacy AES-CTR files from older exports are read only after an explicit
   warning (unauthenticated, weak KDF) and are re-encrypted as `QSCW2`.
 
@@ -159,8 +159,8 @@ The web app reads `QSCW2` and the legacy format. It does not read `QSCW3` files.
 
 ## PWA icons
 
-PNG icons are generated, not committed: run `python3 scripts/generate_icons.py`
-(requires Pillow) before deploy so `static/icons/icon-*.png` exist.
+The PNG icons are committed under `static/icons/`. To redraw them, run
+`python3 scripts/generate_icons.py` (requires Pillow).
 
 ## Tests
 

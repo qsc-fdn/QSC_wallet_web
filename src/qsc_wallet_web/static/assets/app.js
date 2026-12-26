@@ -85,7 +85,18 @@
     var text = String(message || "");
     var word = /^Word (\d+) is not in the BIP39 word list\.$/.exec(text);
     if (word) return tf("Word {n} is not in the BIP39 word list.", { n: word[1] });
-    if (/^invalid address:/i.test(text)) return t("Enter a valid QSC address.");
+    if (/^invalid address\b/i.test(text)) return t("Enter a valid QSC address.");
+    if (/^too many requests/i.test(text)) return t("Too many requests. Wait a moment and try again.");
+    if (/^the node is on a different chain/i.test(text)) return t("The node is on a different chain than this wallet.");
+    if (/^the node is not synced yet/i.test(text)) return t("The node is not synced yet. Try again later.");
+    if (/^transaction envelope v2 is not active yet/i.test(text)) return t("This network does not accept version 2 transactions yet.");
+    if (/^the node returned a different transaction/i.test(text)) return t("The node returned a different transaction than you asked for. Nothing was signed.");
+    if (/^the node returned an unexpected txhash/i.test(text)) return t("The node returned an unexpected transaction hash.");
+    if (/^could not size the transaction fee/i.test(text)) return t("The relay could not compute the transaction fee. Try again.");
+    var funds = /^insufficient funds: amount \+ fee is (\d+) shor/i.exec(text);
+    if (funds) return tf("Not enough balance. Total is {total} QSC.", { total: formatQsc(BigInt(funds[1])) });
+    if (/^insufficient funds: the minimum fee/i.test(text)) return t("The network fee is higher than this payment can cover.");
+    if (/^invalid request body/i.test(text)) return t("The relay refused the request.");
     if (/^wallet creation failed:/i.test(text)) return t("The node could not create the wallet. Try again.");
     if (/^wallet recovery failed:/i.test(text)) return t("The node could not restore the wallet. Check the words and settings.");
     if (/^cannot reach the node/i.test(text)) return t("Cannot reach the node. Check that the node is online.");
@@ -340,7 +351,7 @@
     try {
       return await core().decryptSecret(payload, passphrase, { allowLegacy: !!allowLegacy });
     } catch (error) {
-      if (/legacy wallet file|QSCW3|at least 12 characters/i
+      if (/legacy wallet file|QSCW3|at least 12 characters|did not load/i
           .test(String(error && error.message))) throw error;
       throw new Error(t("Wrong passphrase or damaged key."));
     }
@@ -390,6 +401,13 @@
     localStorage.setItem(VAULT_KEY, JSON.stringify(vault));
     localStorage.setItem(META_KEY, JSON.stringify(state.meta));
     state.vault = vault;
+  }
+
+  /* A new, restored, or imported wallet keeps the user's auto-lock choice. */
+  function resetWalletMeta() {
+    var minutes = state.meta && typeof state.meta.lockMinutes === "number"
+      ? state.meta.lockMinutes : 5;
+    state.meta = { lockMinutes: minutes };
   }
 
   function loadVault() {
@@ -495,6 +513,7 @@
   function signOut() {
     state.session = null;
     state.pending = null;
+    state.submitToken += 1;
     clearTimeout(state.idleTimer);
     goto("welcome");
     toast(t("You are signed out. The wallet stays on this device."));
@@ -550,7 +569,7 @@
         index: 0,
         created: new Date().toISOString()
       };
-      state.meta = { lockMinutes: 5 };
+      resetWalletMeta();
       saveVault(vault);
       renderPhrase($("backup-phrase"), mnemonic);
       VERIFY.words = mnemonic.split(" ");
@@ -869,7 +888,7 @@
         index: Number(indexText),
         created: new Date().toISOString()
       };
-      state.meta = { lockMinutes: 5 };
+      resetWalletMeta();
       saveVault(vault);
       state.session = {
         address: vault.address, pk: vault.pk, scheme: scheme,
@@ -1029,7 +1048,7 @@
         enc: enc2,
         created: new Date().toISOString()
       };
-      state.meta = { lockMinutes: 5 };
+      resetWalletMeta();
       saveVault(vault);
       state.session = {
         address: vault.address, pk: vault.pk, scheme: itemScheme,
@@ -1397,7 +1416,6 @@
       ? new Date(vault.created).toLocaleString(locale()) : "—";
     $("settings-lock").value = String(state.meta.lockMinutes);
     $("about-version").textContent = (state.cfg && state.cfg.version) || "—";
-    $("about-endpoint").textContent = (state.cfg && state.cfg.endpoint) || "—";
     banner($("settings-secret"), "");
   }
 
@@ -1421,6 +1439,8 @@
     localStorage.removeItem(META_KEY);
     state.vault = null;
     state.session = null;
+    state.pending = null;
+    state.submitToken += 1;
     goto("welcome");
   }
 

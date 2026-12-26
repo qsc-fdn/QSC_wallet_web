@@ -732,9 +732,12 @@ def create_app(stub, endpoint_text="127.0.0.1:19009", chain_id=None,
         # Only honour X-Forwarded-For when the operator says a trusted
         # proxy (which overwrites the header) sits in front of the relay.
         if trust_proxy:
+            # The trusted proxy writes X-Forwarded-For: $remote_addr (the
+            # client it saw). Take the rightmost entry, so a header value
+            # sent by the client can never pick someone else's bucket.
             forwarded = request.headers.get("X-Forwarded-For", "")
             if forwarded:
-                return forwarded.split(",")[0].strip()
+                return forwarded.split(",")[-1].strip()
         return request.remote_addr or "unknown"
 
     @app.before_request

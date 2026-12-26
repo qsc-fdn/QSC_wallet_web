@@ -466,6 +466,25 @@ def test_csrf_failures_do_not_consume_rate_budget(client):
     assert _prepare(client).status_code == 200
 
 
+def test_trust_proxy_uses_rightmost_forwarded_for(monkeypatch):
+    monkeypatch.setenv("QSC_TRUST_PROXY", "1")
+    client = make_client()
+    resp = client.get("/api/config", headers={"X-Forwarded-For": "9.9.9.9, 1.2.3.4"})
+    assert resp.status_code == 200
+    keys = list(client.application.rate_limiter.hits)
+    assert ("1.2.3.4", "/api/config") in keys
+    assert ("9.9.9.9", "/api/config") not in keys
+
+
+def test_trust_proxy_off_ignores_forwarded_for(monkeypatch):
+    monkeypatch.delenv("QSC_TRUST_PROXY", raising=False)
+    client = make_client()
+    resp = client.get("/api/config", headers={"X-Forwarded-For": "1.2.3.4"})
+    assert resp.status_code == 200
+    keys = list(client.application.rate_limiter.hits)
+    assert ("1.2.3.4", "/api/config") not in keys
+
+
 def test_rate_limiter_evicts_expired_keys():
     limiter = _RateLimiter(window=60, max_keys=3)
     for i in range(3):

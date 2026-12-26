@@ -1,0 +1,41 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  browser-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/test_qsc_core.js
+
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: qsc-fdn/QSC-Node
+          path: QSC_node
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install QSC node build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config swig libssl-dev libffi-dev \
+            libleveldb-dev libsnappy-dev
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+          python -m pip install -r QSC_node/requirements.txt
+      - name: Run relay tests
+        run: PYTHONPATH=src:QSC_node/src python -m pytest tests/test_app.py -q

@@ -114,6 +114,42 @@ test("QSCW2 encryption roundtrip, wrong passphrase, old 200k read", async () => 
     (await C.decryptSecret(oldPayload, "old passphrase 123")).secret, secret);
 });
 
+test("new QSCW2 writes open with Android/node 200k raw parameters; 600k NFKC still reads", async () => {
+  const secret = "ef".repeat(64);
+  const pass = "correct horse battery staple";
+  const payload = await C.encryptSecret(secret, pass);
+  const raw = C.b64ToBytes(payload);
+  assert.strictEqual(new TextDecoder().decode(raw.subarray(0, 5)), "QSCW2");
+  const salt = raw.subarray(5, 21);
+  const nonce = raw.subarray(21, 33);
+  const body = raw.subarray(33);
+  /* Android WalletCipher.kt / node AESHelper.py: PBKDF2-HMAC-SHA256,
+   * 200000 rounds, raw UTF-8 passphrase. */
+  const material = await crypto.subtle.importKey(
+    "raw", C.utf8(pass), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" },
+    material, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: nonce, additionalData: C.utf8("QSCW2") }, key, body);
+  assert.strictEqual(new TextDecoder().decode(plain), secret);
+
+  /* 600k NFKC payload written by the earlier web build must still open. */
+  const salt2 = new Uint8Array(16).fill(5);
+  const nonce2 = new Uint8Array(12).fill(6);
+  const material2 = await crypto.subtle.importKey(
+    "raw", C.utf8(pass.normalize("NFKC")), "PBKDF2", false, ["deriveKey"]);
+  const key2 = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt2, iterations: 600000, hash: "SHA-256" },
+    material2, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const body2 = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce2, additionalData: C.utf8("QSCW2") },
+    key2, C.utf8(secret));
+  const strong = C.bytesToB64(C.concat(
+    [C.utf8("QSCW2"), salt2, nonce2, new Uint8Array(body2)]));
+  assert.strictEqual((await C.decryptSecret(strong, pass)).secret, secret);
+});
+
 test("legacy CTR payload is gated and flagged", async () => {
   const secret = "cd".repeat(64);
   const iv = new Uint8Array(16).fill(3);

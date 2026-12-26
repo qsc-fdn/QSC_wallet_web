@@ -401,35 +401,48 @@
   }
 
   /* Derive the scheme seed locally. The caller expands it to a key pair with
-   * the vendored signer (QSCPQ.keygen); the seed never leaves the device. */
+   * the vendored signer (QSCPQ.keygen); the seed never leaves the device.
+   * The ML-DSA seed hash runs in WebCrypto (native, constant-time) rather
+   * than the plain-JS SHA-256 below; SHAKE has no WebCrypto form. */
   async function deriveSchemeSeed(words, phrase, scheme, index, passphrase) {
     mnemonicToEntropy(words, phrase);
+    if (!(scheme in SCHEME_ID)) throw new Error("unsupported signature scheme");
     var seed = await mnemonicToSeed(phrase, passphrase);
     var wallet = walletSeed(seed, index);
     seed.fill(0);
-    var out = schemeSeed(wallet, scheme);
+    var id = new Uint8Array([SCHEME_ID[scheme]]);
+    var out;
+    if (scheme === "slh_dsa_sha2_256s") {
+      out = shake256(concat([utf8("QSC-BIP39-SLH-DSA-V1"), id, wallet]), 96);
+    } else {
+      out = new Uint8Array(await global.crypto.subtle.digest(
+        "SHA-256", concat([utf8("QSC-BIP39-ML-DSA-V1"), id, wallet])));
+    }
     wallet.fill(0);
     return out;
   }
 
   /* ---------------- vault encryption (QSCW2) ----------------
-   * New writes use PBKDF2-HMAC-SHA256 with 600k iterations. Reads try 600k
-   * first, then the historical 200k, so older vaults still open. The format
-   * carries no parameters, so a 600k payload will not open in a reader that
-   * only knows 200k until that reader is updated. Legacy AES-CTR payloads
-   * (unauthenticated, key = SHA-256(passphrase)) are read only when the
-   * caller explicitly allows it, and are reported via `legacy: true`. */
+   * The format carries no parameters, so new writes must use exactly the
+   * parameters the Android wallet and the node read: PBKDF2-HMAC-SHA256,
+   * 200000 rounds, raw UTF-8 passphrase (WalletCipher.kt / AESHelper.py).
+   * Reads also accept the 600k-round NFKC payloads written by an earlier
+   * web build, and 200k NFKC, so no existing vault stops opening. Legacy
+   * AES-CTR payloads (unauthenticated, key = SHA-256(passphrase)) are read
+   * only when the caller explicitly allows it, and are reported via
+   * `legacy: true`. */
 
   var QSCW2_MAGIC = utf8("QSCW2");
   var QSCW3_MAGIC = utf8("QSCW3");
-  var PBKDF2_NEW = 600000;
-  var PBKDF2_OLD = 200000;
+  /* New writes: same as Android/node so backups open in both. */
+  var PBKDF2_COMPAT = 200000;
+  /* Written by an earlier web build; read only. */
+  var PBKDF2_STRONG = 600000;
   var MIN_PASSPHRASE_LEN = 12;
 
   async function vaultKey(passphrase, salt, iterations, usages, rawUtf8) {
-    /* New writes and current reads use NFKC. Historical node/Android 200k
-     * files were keyed with the raw UTF-8 passphrase, so decrypt also tries
-     * the raw form at 200k (see decryptSecret). */
+    /* New writes use the raw UTF-8 passphrase like Android/node; NFKC is
+     * only for the historical 600k web payloads (see decryptSecret). */
     var text = rawUtf8 ? String(passphrase) : String(passphrase).normalize("NFKC");
     var material = await global.crypto.subtle.importKey(
       "raw", utf8(text), "PBKDF2", false, ["deriveKey"]);
@@ -446,7 +459,7 @@
     var nonce = new Uint8Array(12);
     global.crypto.getRandomValues(salt);
     global.crypto.getRandomValues(nonce);
-    var key = await vaultKey(passphrase, salt, PBKDF2_NEW, ["encrypt"]);
+    var key = await vaultKey(passphrase, salt, PBKDF2_COMPAT, ["encrypt"], true);
     var body = await global.crypto.subtle.encrypt(
       { name: "AES-GCM", iv: nonce, additionalData: QSCW2_MAGIC },
       key, utf8(hexSecret));
@@ -492,13 +505,12 @@
       var salt = body.subarray(0, 16);
       var nonce = body.subarray(16, 28);
       var ciphertext = body.subarray(28);
-      /* 600k NFKC (current), 200k NFKC (historical web), then 200k raw
-       * UTF-8 (historical node/Android, e.g. decomposed-unicode passphrases
-       * that NFKC would change). */
+      /* 200k raw UTF-8 (Android, node, and new writes) first, then the
+       * historical 600k NFKC and 200k NFKC web payloads. */
       var attempts = [
-        { iterations: PBKDF2_NEW, rawUtf8: false },
-        { iterations: PBKDF2_OLD, rawUtf8: false },
-        { iterations: PBKDF2_OLD, rawUtf8: true }
+        { iterations: PBKDF2_COMPAT, rawUtf8: true },
+        { iterations: PBKDF2_STRONG, rawUtf8: false },
+        { iterations: PBKDF2_COMPAT, rawUtf8: false }
       ];
       for (var i = 0; i < attempts.length; i++) {
         try {

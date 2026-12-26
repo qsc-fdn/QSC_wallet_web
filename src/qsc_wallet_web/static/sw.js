@@ -3,7 +3,7 @@
    the fallback when the network is down. The shell lives under the directory
    of this script, so the wallet works at / and at /wallet/. */
 var BASE = new URL("./", self.location.href).pathname;
-var CACHE = "qsc-wallet-v13";
+var CACHE = "qsc-wallet-v14";
 var SHELL = [
   BASE,
   BASE + "assets/styles.css",

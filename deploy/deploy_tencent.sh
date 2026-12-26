@@ -254,7 +254,7 @@ exec 9>/run/qsc-wallet-web.lock
 flock 9
 $ENGINE rm -f qsc-wallet-web >/dev/null 2>&1 || true
 $ENGINE run -d --name qsc-wallet-web --restart unless-stopped --network host --memory=512m --no-healthcheck \
-  -e PYTHONUNBUFFERED=1 -e PYTHONPATH=/opt/qsc-wallet-web/src \
+  -e PYTHONUNBUFFERED=1 -e PYTHONPATH=/opt/qsc-wallet-web/src -e QSC_TRUST_PROXY=1 \
   -v /opt/qsc-wallet-web/src:/opt/qsc-wallet-web/src:ro \
   --entrypoint /usr/local/bin/python "$image" -m qsc_wallet_web \
   --rpc-host 127.0.0.1 --rpc-port 19009 --bind 127.0.0.1 --port 8090 >/dev/null
@@ -418,7 +418,7 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-Forwarded-Proto https;
     proxy_read_timeout 120s;
     proxy_connect_timeout 10s;

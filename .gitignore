@@ -22,4 +22,3 @@ wallet.json
 *.seed
 credentials*.json
 
-src/qsc_wallet_web/static/icons/icon-*.png
