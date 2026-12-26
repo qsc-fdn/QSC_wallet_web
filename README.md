@@ -63,6 +63,69 @@ Options:
 | `--rpc-port` | `19009` | QSC node gRPC port |
 | `--bind` | `127.0.0.1` | Address the relay listens on |
 | `--port` | `8090` | Port the relay listens on |
+| `--chain-id-hex` | QSC mainnet | Pin the relay to this chain_id (hex). Overrides `QSC_WALLET_CHAIN_ID_HEX` |
+| `--network-name` | `mainnet` / `custom` | Network name shown to the browser. Overrides `QSC_WALLET_NETWORK_NAME` |
+
+### Chain pinning (relay)
+
+The relay signs for exactly one chain, pinned by configuration. The default
+pin is the QSC mainnet chain_id (82 bytes: configured
+genesis_prev_headerhash || genesis header hash). Prepare and submit always
+use the configured pin — never a chain_id claimed by the node or derived
+from relay-local genesis files. The node API exposes no chain_id field, so
+the relay derives the node's identity the way the node does
+(`qsc.core.chainid`): `NodeInfo.network_id` (which the node sets to its
+configured genesis_prev_headerhash) concatenated with genesis block 0's
+`hash_header` from `GetBlockByNumber(0)`. Block 0's `hash_header_prev`
+field is a different value on some networks (the tutorial devnet's is
+`QSC Tutorial Devnet`) and is not part of the signing chain_id. The relay
+refuses overview/prepare/submit with 502 when the derived identity does
+not reproduce the pin, or when the node cannot produce its genesis. A successful check is
+cached for 5 minutes. `GET /api/config` discloses the network name, the
+pinned chain_id, and its SHA-256 fingerprint (first 16 hex chars); these
+are public identity, not secrets. The node endpoint is still not disclosed.
+
+The browser pins the same chain from local build-time config:
+`static/assets/chain_config.js` sets `window.QSC_WALLET_CHAIN_ID` (empty =
+mainnet). A devnet/testnet build must set it to the same chain_id hex the
+relay is pinned to; the confirm screen shows the network label and chain
+fingerprint, and a relay claiming a different chain disables sending. It
+is an external file because the page CSP (`script-src 'self'`) blocks
+inline scripts — an inline assignment in `index.html` would never run.
+
+To serve a devnet/testnet node, pin that network explicitly — there is no
+auto-detection:
+
+```bash
+QSC_WALLET_CHAIN_ID_HEX=<devnet chain_id hex> \
+QSC_WALLET_NETWORK_NAME=devnet \
+qsc-wallet-web --rpc-host 127.0.0.1 --rpc-port 19009 --port 8090
+# or: qsc-wallet-web --chain-id-hex <hex> --network-name devnet ...
+```
+
+An invalid configured chain_id stops the relay at startup instead of
+falling back to mainnet.
+
+Relay transaction rules:
+
+- Only envelope **v2** transfers are prepared and submitted; v1 (and any
+  other version) is rejected on submit with 400.
+- The fee must satisfy the node's rule `fee >= base_fee * signed_size`,
+  sized over the signed transaction (signature per scheme + 64-byte
+  txhash + protobuf overhead) and iterated to a fixed point, since raising
+  the fee can grow its own varint. A user fee at/above the minimum is kept
+  exactly; a lower or blank (0) fee is bumped to the minimum and shown on
+  the confirm screen. The relay verifies the node-built transaction's
+  recipient, amount, public key, message, master address, **fee, and
+  nonce** against the request and refuses any substitution with 502.
+- If `amount + fee` exceeds the balance, prepare returns 400
+  `insufficient funds: ...` instead of a generic node error.
+- Submit returns the txhash computed by the relay under the pinned
+  chain_id; a node `SUBMITTED` reply with a missing or different txhash is
+  refused with 502, not shown as success.
+- Overview requires a canonical `Q` address (QIP-55 checksum verified for
+  mixed case) and returns 502 — never a zero balance — when the balance
+  read fails.
 
 ## Deploy
 

@@ -102,6 +102,7 @@ input:focus,select:focus,textarea:focus{outline:0;border-color:var(--accent);
 .banner{border:1px solid rgba(255,107,122,.4);background:rgba(255,107,122,.08);color:var(--danger);
   padding:11px 13px;border-radius:12px;font-size:13px;word-break:break-word}
 .banner.ok{border-color:rgba(47,191,113,.4);background:rgba(47,191,113,.09);color:var(--success)}
+.banner.warn{border-color:rgba(247,185,85,.45);background:rgba(247,185,85,.09);color:var(--warning)}
 
 .balance-card{align-items:flex-start}
 .balance{font-size:34px;font-weight:800;letter-spacing:-1px;font-variant-numeric:tabular-nums}

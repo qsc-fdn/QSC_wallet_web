@@ -215,6 +215,7 @@
       <div class="card balance-card">
         <span class="eyebrow">Balance</span>
         <div class="balance" id="home-balance">—</div>
+        <div class="hint">Balance and activity are reported by the relay and are not independently verified.</div>
         <div class="balance-sub" id="home-fiat"></div>
         <div class="addr-row">
           <code class="addr" id="home-address"></code>
@@ -258,6 +259,7 @@
         <div class="field">
           <label for="send-fee">Fee (QSC)</label>
           <input id="send-fee" inputmode="decimal" placeholder="Leave empty for the node fee" autocomplete="off">
+          <span class="hint">Left empty, the fee is capped at 0.01 QSC. Enter a fee to allow more.</span>
         </div>
         <button class="btn primary" type="submit" id="send-review">Review</button>
         <button class="btn ghost" type="button" data-back>Cancel</button>
@@ -271,6 +273,9 @@
         <div class="kv"><span>Fee</span><code id="confirm-fee"></code></div>
         <div class="kv"><span>Total</span><code id="confirm-total"></code></div>
         <div class="kv"><span>Nonce</span><code id="confirm-nonce"></code></div>
+        <div class="kv"><span>Network</span><code id="confirm-network"></code></div>
+        <div class="kv"><span>Chain fingerprint</span><code id="confirm-chain"></code></div>
+        <div class="kv"><span>Envelope version</span><code id="confirm-version"></code></div>
         <button class="btn primary" type="button" id="send-sign">Sign and send</button>
         <button class="btn ghost" type="button" id="send-cancel">Cancel</button>
         <div class="banner" id="send-result" hidden></div>
@@ -343,6 +348,7 @@
   <div class="toast" id="toast" hidden></div>
 </div>
 
+<script src="assets/chain_config.js"></script>
 <script src="assets/qsc_pq.js"></script>
 <script src="assets/sphincs.js"></script>
 <script src="assets/qsc_core.js"></script>

@@ -150,7 +150,9 @@ function fixtureIntent() {
     toAddress: Uint8Array.from({ length: 64 }, (_, i) => i),
     amount: 9007199254740993n,
     feeCap: 5000n,
-    expectedNonce: 7n
+    expectedNonce: 7n,
+    /* Explicit local-config override: the fixture chain is not mainnet. */
+    expectedChainId: FIXTURE.chain_id
   };
 }
 
@@ -180,9 +182,128 @@ test("prepared tx verification refuses substitutions", () => {
   assert.throws(() => C.verifyPreparedTransfer(
     { ...FIXTURE, hash: "00".repeat(64) }, fixtureIntent()), /hash does not match/);
   assert.throws(() => C.verifyPreparedTransfer(
-    { ...FIXTURE, chain_id: "00".repeat(64) }, fixtureIntent()), /hash does not match/);
+    { ...FIXTURE, chain_id: "00".repeat(64) }, fixtureIntent()),
+    /different chain/);
   const tampered = Buffer.from(FIXTURE.tx, "base64");
   tampered[tampered.length - 20] ^= 1;
   assert.throws(() => C.verifyPreparedTransfer(
     { ...FIXTURE, tx: tampered.toString("base64") }, fixtureIntent()));
+});
+
+/* ---- PR#2 frontend hardening regressions ---- */
+
+test("mainnet chain_id is pinned and required by default", () => {
+  assert.strictEqual(C.MAINNET_CHAIN_ID,
+    "696e20746865206d6964646c65206f6620657665727920646966666963756c747920" +
+    "6c696573206f70706f7274756e697479d87c255152c7100a42ede40210c61c94574" +
+    "087fe48ec18e3dc7778af7a0977f7");
+  assert.strictEqual(C.MAINNET_CHAIN_ID.length, 164); /* 82 bytes */
+  /* Without an explicit local-config override, the fixture (non-mainnet)
+   * chain is refused even though its hash is self-consistent. */
+  const intent = fixtureIntent();
+  delete intent.expectedChainId;
+  assert.throws(() => C.verifyPreparedTransfer(FIXTURE, intent),
+    /different chain.*Nothing was signed/);
+  /* A relay claiming mainnet while the tx is for another chain: refused. */
+  assert.throws(() => C.verifyPreparedTransfer(
+    { ...FIXTURE, chain_id: C.MAINNET_CHAIN_ID }, fixtureIntent()),
+    /different chain/);
+  const verified = C.verifyPreparedTransfer(FIXTURE, fixtureIntent());
+  assert.strictEqual(verified.version, 2);
+  assert.strictEqual(verified.chainId, FIXTURE.chain_id);
+  /* Fingerprint matches the relay definition: SHA-256(chain_id)[:16]. */
+  assert.strictEqual(verified.chainFingerprint,
+    require("node:crypto").createHash("sha256")
+      .update(Buffer.from(FIXTURE.chain_id, "hex")).digest("hex").slice(0, 16));
+  assert.strictEqual(C.chainFingerprint(C.MAINNET_CHAIN_ID), "291c321d4bb5bf7a");
+});
+
+test("envelope v1 downgrade and unknown versions are refused", () => {
+  const raw = Buffer.from(FIXTURE.tx, "base64");
+  assert.strictEqual(raw[raw.length - 1], 2); /* version field value */
+  const v1 = Buffer.from(raw); v1[v1.length - 1] = 1;
+  assert.throws(() => C.verifyPreparedTransfer(
+    { ...FIXTURE, tx: v1.toString("base64") }, fixtureIntent()),
+    /version 1 envelope.*Nothing was signed/);
+  const v3 = Buffer.from(raw); v3[v3.length - 1] = 3;
+  assert.throws(() => C.verifyPreparedTransfer(
+    { ...FIXTURE, tx: v3.toString("base64") }, fixtureIntent()),
+    /unknown version/);
+});
+
+test("duplicate protobuf scalar fields are refused", () => {
+  const raw = Buffer.from(FIXTURE.tx, "base64");
+  /* Append a second fee field (tag 0x10, value 1): last-wins would hide it. */
+  const dupFee = Buffer.concat([raw, Buffer.from([0x10, 0x01])]);
+  assert.throws(() => C.verifyPreparedTransfer(
+    { ...FIXTURE, tx: dupFee.toString("base64") }, fixtureIntent()),
+    /duplicate fields.*Nothing was signed/);
+  /* Append a second version field (tag varint 0x88 0x02, value 2). */
+  const dupVersion = Buffer.concat([raw, Buffer.from([0x88, 0x02, 0x02])]);
+  assert.throws(() => C.verifyPreparedTransfer(
+    { ...FIXTURE, tx: dupVersion.toString("base64") }, fixtureIntent()),
+    /duplicate fields/);
+  assert.throws(() => C.decodeTransferTx(dupFee), /duplicate fields/);
+});
+
+test("blank-fee cap comes from local constants only", () => {
+  assert.strictEqual(C.blankFeeCap(1500000000n), 10000000n); /* 1.5 QSC -> 0.01 */
+  assert.strictEqual(C.blankFeeCap(100000000000n), 10000000n); /* never above 0.01 */
+  assert.strictEqual(C.blankFeeCap(10000000n), 1000000n); /* tiny: 0.001 floor */
+  assert.strictEqual(C.blankFeeCap(100000000n), 5000000n); /* 0.1 QSC -> 5% */
+  assert.ok(C.blankFeeCap(10n ** 18n) <= C.BLANK_FEE_CAP_MAX);
+});
+
+test("QSCW3 is explicitly unsupported, never legacy", async () => {
+  const payload = C.bytesToB64(C.concat(
+    [C.utf8("QSCW3"), new Uint8Array(16).fill(1),
+     new Uint8Array(12).fill(2), new Uint8Array(32).fill(3)]));
+  assert.strictEqual(C.isUnsupportedPayload(payload), true);
+  assert.strictEqual(C.isLegacyPayload(payload), false);
+  await assert.rejects(
+    () => C.decryptSecret(payload, "any passphrase 123", { allowLegacy: true }),
+    /QSCW3 wallet file.*does not support/);
+});
+
+test("encryptSecret refuses short passphrases at the core", async () => {
+  await assert.rejects(() => C.encryptSecret("ab".repeat(32), "short"),
+    /at least 12 characters/);
+  await assert.rejects(() => C.encryptSecret("ab".repeat(32), ""),
+    /at least 12 characters/);
+});
+
+test("200k vault with raw-UTF8 decomposed passphrase opens via fallback", async () => {
+  const secret = "ef".repeat(64);
+  const decomposed = "cafe\u0301 passphrase 123"; /* NFKC would compose \u00e9 */
+  assert.notStrictEqual(decomposed.normalize("NFKC"), decomposed);
+  const salt = new Uint8Array(16).fill(11);
+  const nonce = new Uint8Array(12).fill(13);
+  const material = await crypto.subtle.importKey(
+    "raw", C.utf8(decomposed), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 200000, hash: "SHA-256" },
+    material, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const body = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce, additionalData: C.utf8("QSCW2") },
+    key, C.utf8(secret));
+  const payload = C.bytesToB64(C.concat(
+    [C.utf8("QSCW2"), salt, nonce, new Uint8Array(body)]));
+  assert.strictEqual((await C.decryptSecret(payload, decomposed)).secret, secret);
+});
+
+test("expected txhash is local, v2-sized, and signature-bound", () => {
+  const verified = C.verifyPreparedTransfer(FIXTURE, fixtureIntent());
+  const sig = new Uint8Array(2420).fill(7);
+  const hash = C.expectedTxHash(verified.tx, sig);
+  assert.strictEqual(hash.length, 64);
+  assert.strictEqual(C.isValidTxHash(C.bytesToHex(hash)), true);
+  assert.strictEqual(C.isValidTxHash("deadbeef"), false);
+  assert.strictEqual(C.isValidTxHash(""), false);
+  assert.strictEqual(C.isValidTxHash(undefined), false);
+  const other = new Uint8Array(2420).fill(8);
+  assert.notStrictEqual(C.bytesToHex(C.expectedTxHash(verified.tx, other)),
+    C.bytesToHex(hash));
+  /* Deterministic for the same signed tx. */
+  assert.strictEqual(C.bytesToHex(C.expectedTxHash(verified.tx, sig)),
+    C.bytesToHex(hash));
 });
