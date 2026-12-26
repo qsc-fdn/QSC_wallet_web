@@ -12,14 +12,26 @@ A mobile-first web wallet for Quantum Safe Coin (QSC). The keys stay in the brow
 - Signs transfers in the browser. The relay only prepares and sends them.
 - Works in English and Chinese.
 
-The server never stores the recovery phrase, the secret key, or the passphrase.
+The server never receives the recovery phrase, the BIP39 passphrase, the
+seed, or the secret key: creation and recovery derive keys locally in the
+browser (`assets/qsc_core.js`, derivation rule V1, same as the Android
+wallet), and there is no relay endpoint that accepts them. Before signing,
+the browser decodes the relay-prepared transaction, checks recipient,
+amount, fee cap, nonce, scheme, and public key against the user's intent,
+and recomputes the signable hash; any mismatch refuses to sign.
+
+Residual trust: the relay serves the wallet JavaScript, so a compromised
+relay can ship key-stealing code on the next visit. Client-side derivation
+and verification remove protocol trust, not code-delivery trust. Balance and
+history are the node's word via the relay; confirm large incoming payments
+independently.
 
 ## Layout
 
 - `src/qsc_wallet_web/app.py`: the Flask relay. It calls the node gRPC API, derives addresses, and serves the static app.
 - `src/qsc_wallet_web/static/`: the browser app.
   - `assets/app.js`: all app logic.
-  - `assets/wallet_crypto.js`: wallet file encryption and decryption.
+  - `assets/qsc_core.js`: local BIP39/QSC derivation, address binding, vault encryption, prepared-transaction verification.
   - `assets/bip39.js`: word list and checksum checks.
   - `assets/i18n.js`: Chinese text.
   - `sw.js`: service worker cache.
@@ -64,14 +76,30 @@ bash deploy/deploy_tencent.sh logs    # show relay logs
 ```
 
 The script reads host, user, and key path from `../QSC_deploy/deploy/host.env` and `QSC_TENCENT_*` environment variables. Do not commit those values.
+`host.env` is parsed as allowlisted `KEY=VALUE` data, never executed. SSH
+host keys must be pinned in `~/.ssh/known_hosts` (or
+`QSC_TENCENT_KNOWN_HOSTS`) before deploying; the script refuses unpinned
+hosts.
 
 ## Wallet file format
 
 - `QSCW2`: `base64("QSCW2" || salt(16) || nonce(12) || AES-256-GCM(hex seed) || tag(16))`.
-  The key is PBKDF2-HMAC-SHA256 of the passphrase with 200000 rounds. The magic `QSCW2` is the GCM additional data.
-- Legacy AES-CTR files from older exports are also read.
+  The key is PBKDF2-HMAC-SHA256 of the passphrase. New writes use 600000
+  rounds; reads also accept the historical 200000 rounds. The format carries
+  no parameters, so a newly written file will not open in a reader that only
+  knows 200000 rounds until that reader is updated. The magic `QSCW2` is the
+  GCM additional data.
+- Legacy AES-CTR files from older exports are read only after an explicit
+  warning (unauthenticated, weak KDF) and are re-encrypted as `QSCW2`.
 
 The web app reads `QSCW2` and the legacy format. It does not read `QSCW3` files.
+
+## Tests
+
+```bash
+node --test tests/test_qsc_core.js
+PYTHONPATH=src:../QSC_node/src python -m pytest tests/test_app.py
+```
 
 ## License
 
