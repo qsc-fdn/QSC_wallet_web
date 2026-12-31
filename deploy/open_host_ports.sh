@@ -7,8 +7,8 @@
 # before pinning a new host.
 set -euo pipefail
 umask 077
-KEY="${QSC_ORACLE_KEY:-$HOME/Downloads/ssh-key-2026-11-27.key}"
-HOST="${QSC_ORACLE_HOST:-151.145.54.229}"
+KEY="${QSC_ORACLE_KEY:-$HOME/.ssh/qsc-oracle.key}"
+HOST="${QSC_ORACLE_HOST:-your-oracle-host.example.com}"
 USER_NAME="${QSC_ORACLE_USER:-opc}"
 KNOWN_HOSTS="${QSC_ORACLE_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
 case $KEY in '~/'*) KEY="$HOME/${KEY#~/}" ;; esac

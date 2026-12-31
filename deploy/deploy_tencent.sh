@@ -43,7 +43,7 @@ if [ -f "$HOST_ENV" ]; then
 fi
 
 KEY="${QSC_TENCENT_KEY:?missing QSC_TENCENT_KEY}"
-HOST="${QSC_TENCENT_HOST:-170.106.143.251}"
+HOST="${QSC_TENCENT_HOST:-your-host.example.com}"
 USER_NAME="${QSC_TENCENT_USER:-ubuntu}"
 KNOWN_HOSTS="${QSC_TENCENT_KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
 # Expand a leading ~/ ourselves (values are data; the shell never sees them).
@@ -333,7 +333,7 @@ limit_conn_zone $binary_remote_addr zone=qsc_wallet_conn:10m;
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    server_name 170.106.143.251;
+    server_name your-host.example.com;
     server_tokens off;
     limit_conn qsc_wallet_conn 20;
 
@@ -360,7 +360,7 @@ limit_conn_zone $binary_remote_addr zone=qsc_wallet_conn:10m;
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    server_name 170.106.143.251;
+    server_name your-host.example.com;
     server_tokens off;
     limit_conn qsc_wallet_conn 20;
 
@@ -378,12 +378,12 @@ server {
     listen 443 ssl default_server;
     listen [::]:443 ssl default_server;
     http2 on;
-    server_name 170.106.143.251;
+    server_name your-host.example.com;
     server_tokens off;
     limit_conn qsc_wallet_conn 20;
 
-    ssl_certificate     /etc/letsencrypt/live/170.106.143.251/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/170.106.143.251/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/your-host.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/your-host.example.com/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_cache shared:SSL:2m;
     ssl_session_timeout 1h;
@@ -426,7 +426,9 @@ deploy_https() {
   log "install nginx and request the IP certificate"
   local wd stage http_hash tls_hash renew_hash cron_hash
   make_local_stage; wd=$LOCAL_STAGE
-  nginx_http_conf > "$wd/http.conf"; nginx_tls_conf > "$wd/tls.conf"; renew_script > "$wd/renew"
+  nginx_http_conf | sed "s/your-host\.example\.com/$HOST/g" > "$wd/http.conf"
+  nginx_tls_conf | sed "s/your-host\.example\.com/$HOST/g" > "$wd/tls.conf"
+  renew_script > "$wd/renew"
   printf '%s\n' '17 3 * * * root /usr/local/bin/qsc-wallet-renew' > "$wd/cron"
   chmod 600 "$wd/http.conf" "$wd/tls.conf" "$wd/renew" "$wd/cron"
   http_hash=$(sha256_file "$wd/http.conf")
